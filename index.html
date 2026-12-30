@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Rd6Ow8nzN/gUA9nZ9X9pSv7c+w0L1hKqihH6FkLkQao='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-IKr+3+yXwZehtCAPVrsn4zC8S2EQrKsv5KFWJfvFgkE='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -304,6 +304,49 @@ def seen_gpu(exe):
         print("devices", o[-800:], flush=True); time.sleep(2)
     if not os.environ.get("PHONE_CPU"): raise Oops("GPUは借りられましたが、モデルを動かす部品からGPUが見えません。GPUを返して、起動し直してください")
 
+def forge(exe):
+    """T4などでは、GPU用の部品をはじめの1回だけその場で組み立てる。モデルの取り寄せを待つ間に、先に全部組み立てて取っておく"""
+    try: return subprocess.Popen([exe, "--list-devices"], stdin=subprocess.DEVNULL, stdout=open(ROOT + "/forge.log", "w"), stderr=subprocess.STDOUT, env={**surroundings(exe), "CUDA_MODULE_LOADING": "EAGER"}, preexec_fn=lambda: os.nice(10))
+    except OSError as e: print("forge", e, flush=True)
+
+def forged(j, wait=90):
+    """組み立ての終わりを待つ。長いときは途中でやめる。できた分は残るので、続きはモデルがする"""
+    if not j: return
+    try: j.wait(wait)
+    except subprocess.TimeoutExpired: j.terminate(); j.wait(); print("forge cut", flush=True)
+
+def hold_near(f, most=15):
+    """取り寄せたばかりのファイルのうち、まだメモリーに残っている後ろの部分を読み直して、読み込みの間に追い出されにくくする。読んだ量（GB）を返す"""
+    n, step, slow, t0 = os.path.getsize(f), 64 << 20, 0, time.time(); at = n
+    buf = bytearray(8 << 20)
+    with open(f, "rb", buffering=0) as r:
+        os.posix_fadvise(r.fileno(), 0, 0, os.POSIX_FADV_RANDOM)      # 残っていない部分まで先読みさせない
+        while at > 0 and slow < 2 and time.time() - t0 < most:
+            at = max(0, at - step); t = time.time()
+            for i in range(at, min(n, at + step), len(buf)):
+                r.seek(i); r.readinto(buf)
+                if time.time() - t > .25: slow += 1; break
+    return round((n - at) / 1e9, 1)
+
+def read_ahead(fs):
+    """ディスクに置いたまま引く表を、返事を書いていない間に、空いたメモリーへ少しずつ載せておく。初めの読み取りが速くなる"""
+    mine = llm
+    def go():
+        for f in fs:
+            n = os.path.getsize(f)
+            with open(f, "rb", buffering=0) as r:
+                buf, i = bytearray(16 << 20), 0
+                while i < n:
+                    if llm is not mine or mine.poll() is not None or st["stage"] == "off": return
+                    if any(g.get("go") and not g["done"] for g in list(gens.values())): time.sleep(.5); continue
+                    if i % (1 << 30) == 0 and spare_ram() < 1.5e9: return
+                    i += r.readinto(buf) or n
+    threading.Thread(target=go, daemon=True).start()
+
+def spare_ram():
+    try: return int(re.search(r"MemFree:\s+(\d+)", open("/proc/meminfo").read()).group(1)) * 1024
+    except (OSError, AttributeError): return 0
+
 def size_of(d):
     n = 0
     for r, _, fs in os.walk(d):
@@ -332,7 +375,7 @@ def clear(room, keep):
         os.remove(f)
     if old: shelf()
 
-def fetch(repo, fs):
+def fetch(repo, fs, last=False):
     from huggingface_hub import hf_hub_download
     d = f"{ROOT}/models/" + repo.replace("/", "__")
     os.makedirs(d, exist_ok=True)
@@ -353,7 +396,7 @@ def fetch(repo, fs):
             say(done=n, total=total)
     threading.Thread(target=watch, daemon=True).start()
     try:
-        for f, n in need:
+        for f, n in (need[::-1] if last else need):    # 大きい表が別のファイルのときは、すぐGPUへ載せる1つめを最後に取り寄せる
             hf_hub_download(repo, f, local_dir=d)
     except Exception as e:
         raise Oops(f"モデルを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）")
@@ -413,7 +456,7 @@ def launch(exe, gguf, ctx, extra):
             tail = [l.strip() for l in open(ROOT + "/llm.log", errors="replace") if l.strip()][-3:]
             raise Oops("モデルを起動できません：" + " / ".join(tail)[-300:])
         try:
-            if urllib.request.urlopen(url + "/health", timeout=5).status == 200: return
+            if urllib.request.urlopen(url + "/health", timeout=5).status == 200: st.setdefault("times", {}).setdefault("loads", []).append(round(time.time() - t, 1)); return
         except OSError: pass
         time.sleep(.1)
 
@@ -435,7 +478,7 @@ def setup(w):
         for g in list(gens.values()):
             if g.get("go"): g["stop"] = True          # 書きかけは止める。順番待ちは、新しいモデルが答える
         def eng():
-            try: box["exe"] = engine(build(w))
+            try: box["exe"] = engine(build(w)); box["jit"] = forge(box["exe"]); box["jit0"] = time.time()
             except Exception as e: box["err"] = f"実行エンジンを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）"
             box["sec"] = round(time.time() - t0, 1)
         t = threading.Thread(target=eng, daemon=True); t.start()          # モデルを探すのと同時に始める
@@ -444,11 +487,14 @@ def setup(w):
         fs = files(repo, q, w["model"] in ("qwen", "free") and w.get("spec", 2))
         times = st["times"]; times["look"] = round(time.time() - t0, 1); st["env"] = tools_here()
         say(stage="download", total=sum(n for _, n in fs))
-        gguf = fetch(repo, fs); t1 = time.time()
+        gguf = fetch(repo, fs, w["model"] in Q4); t1 = time.time()
         shelf({label(w): [[f"{ROOT}/models/{repo.replace('/', '__')}/{f}", n] for f, n in fs]})
         t.join(); times.update(engine=box["sec"], extra=round(time.time() - t1, 1)); t1 = time.time()
         if "err" in box: raise Oops(box["err"])
-        seen_gpu(box["exe"]); say(stage="load", slow="")
+        say(stage="load", slow=""); forged(box.get("jit")); seen_gpu(box["exe"]); times.update(jit=round(time.time() - box["jit0"], 1), wait=round(time.time() - t1, 1)); t1 = time.time()
+        if w["model"] in Q4 and len(fs) > 1 and times.get("gb"):
+            try: times["near"] = hold_near(gguf)
+            except OSError as e: print("near", e, flush=True)
         start(box["exe"], gguf, ctx, extra, w)
         st["times"]["load"] = round(time.time() - t1, 1)
         try:
@@ -468,6 +514,7 @@ def setup(w):
         times.update(total=round(time.time() - t0, 1)); print("times", json.dumps(times), st["env"], flush=True)
         say(stage="ready", file=os.path.basename(gguf), quant=q, ctx=box["ctx"], tools=caps.get("supports_tool_calls", True))
         ring("ready")
+        if w["model"] in Q4 and len(fs) > 1: read_ahead([f"{ROOT}/models/{repo.replace('/', '__')}/{f}" for f, _ in fs[1:]])
     except Oops as e:
         say(stage="error", msg=str(e)); ring("ready")
     except Exception as e:
@@ -938,11 +985,13 @@ got = {"user": False, "files": False, "net": False}
 def limit(k, n):
     try: resource.setrlimit(k, (n, n))
     except (OSError, ValueError): pass
-os.dup2(os.open("/dev/null", os.O_RDWR), 0); os.closerange(3, 1024)
+os.dup2(os.open("/dev/null", os.O_RDWR), 0)
+if c.get("door"): c["door"] != 3 and os.dup2(c["door"], 3); os.closerange(4, 1024)
+else: os.closerange(3, 1024)
 try: open("/proc/self/oom_score_adj", "w").write("1000")
 except OSError: pass
 lib.unshare(0x40000000)                               # 通信の入り口ごと分ける。許されない機械では、下の仕組みだけで止める
-os.nice(5); limit(resource.RLIMIT_AS, c["mem"]); limit(resource.RLIMIT_CPU, c["sec"] * 4); limit(resource.RLIMIT_FSIZE, 100_000_000)
+os.nice(5); limit(resource.RLIMIT_AS, c["mem"]); limit(resource.RLIMIT_CPU, c["sec"] * 4); limit(resource.RLIMIT_FSIZE, 400_000_000 if c.get("door") else 100_000_000)
 limit(resource.RLIMIT_NPROC, 64); limit(resource.RLIMIT_NOFILE, 256); limit(resource.RLIMIT_CORE, 0)
 if os.getuid() == 0:
     os.setgroups([]); os.setresgid(U, U, U); os.setresuid(U, U, U)
@@ -960,7 +1009,7 @@ if abi >= 1:                                          # 開いてよいフォル
         except OSError: return
         L(445, rs, 1, struct.pack("=Qi", (ok if os.path.isdir(p) else ok & one) & fs, f), 0); os.close(f)
     if rs >= 0:
-        for p in {"/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/localtime", "/etc/timezone", "/proc/cpuinfo", "/proc/meminfo", "/sys/devices/system/cpu", sys.prefix, sys.base_prefix, *c["see"], *[p for p in sys.path if p]}: let(p, see)
+        for p in {"/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/localtime", "/etc/timezone", "/etc/ssl", "/etc/os-release", "/etc/lsb-release", "/etc/debian_version", "/proc/cpuinfo", "/proc/meminfo", "/sys/devices/system/cpu", sys.prefix, sys.base_prefix, *c["see"], *[p for p in sys.path if p]}: let(p, see)
         for p in ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"): let(p, one)
         let(D, fs & ~(1 | 1 << 6 | 1 << 11))
         got["files"] = L(446, rs, 0) == 0
@@ -971,6 +1020,7 @@ if os.uname().machine == "x86_64" and struct.calcsize("P") == 8:      # 通信�
     F = [op(LD, 4), op(EQ, 0xC000003E, 1, 0), op(RET, 0x80000000), op(LD, 0), op(GE, 0x40000000, 0, 1), op(RET, EPERM), op(EQ, 435, 0, 1), op(RET, 0x50026)]
     for n in no: F += [op(EQ, n, 0, 1), op(RET, EPERM)]
     F += [op(EQ, 53, 0, 5), op(LD, 24), op(AND, 0xF), op(EQ, 1, 0, 1), op(RET, ALLOW), op(RET, EPERM)]
+    for n, at in ((44, 40), (46, 32), (307, 40)): F += [op(EQ, n, 0, 4), op(LD, at), op(SET, 0x20000000, 0, 1), op(RET, EPERM), op(RET, ALLOW)]
     F += [op(EQ, 56, 0, 3), op(LD, 16), op(SET, 0x7E020000, 0, 1), op(RET, EPERM), op(RET, ALLOW)]
     b = ctypes.create_string_buffer(b"".join(F)); p = ctypes.create_string_buffer(struct.pack("HxxxxxxQ", len(F), ctypes.addressof(b)))
     if L(317, 1, 1, ctypes.addressof(p)) == 0:
@@ -984,8 +1034,85 @@ if not got["user"] or not got["net"] and not c.get("loose"): print("閉じた場
 
 import ast, gc, linecache, traceback, types, warnings
 warnings.simplefilter("ignore")
+if c.get("door"):                                     # 外へつなぐのは、係に頼んでつないでもらう。行き先は係が確かめ、つながった線だけを受け取る。ここから自分でつなぐことはできない
+    import _socket, builtins, errno, importlib, mimetypes, re as _re, runpy, socket as S, subprocess as P, threading, weakref
+    mimetypes.knownfiles = []
+    door, lk, wait, own = S.socket(fileno=3), threading.Lock(), weakref.WeakKeyDictionary(), S.socket
+    kept = {k: getattr(own, k) for k in ("__init__", "connect", "connect_ex", "setsockopt", "bind")}
+    def beg(**q):
+        with lk: door.send(json.dumps(q).encode()[:4000]); b, f, _, _ = S.recv_fds(door, 65536, 1)
+        r = json.loads(b or b'{"err": "\\u901a\\u4fe1\\u306e\\u4fc2\\u304c\\u6b62\\u307e\\u308a\\u307e\\u3057\\u305f"}')
+        return r, f[0] if f else -1
+    def lookup(host, port=0, family=0, type=0, proto=0, flags=0):
+        host = host.decode() if isinstance(host, bytes) else host
+        if isinstance(port, (str, bytes)): port = {"http": 80, "https": 443, "ftp": 21}.get(port if isinstance(port, str) else port.decode()) or int(port)
+        r, _ = beg(q="name", host=str(host or "localhost")) if family in (0, S.AF_INET) else ({"err": "IPv6 は使えません"}, 0)
+        if "err" in r: raise S.gaierror(S.EAI_NONAME, r["err"])
+        t = S.SOCK_DGRAM if type and int(type) & 15 == 2 else S.SOCK_STREAM
+        return [(S.AF_INET, t, 17 if t == S.SOCK_DGRAM else 6, "", (ip, int(port or 0))) for ip in r["ips"]]
+    def init(s, family=-1, type=-1, proto=-1, fileno=None):
+        if fileno is None and family in (-1, S.AF_INET, S.AF_INET6):
+            if int(S.SOCK_STREAM if type == -1 else type) & 15 != 1: raise PermissionError(errno.EPERM, "使えるのはTCPの通信だけです")
+            x, y = _socket.socketpair(); y.close()
+            kept["__init__"](s, S.AF_INET if family == -1 else family, S.SOCK_STREAM, max(proto, 0), x.detach()); wait[s] = []
+            if S.getdefaulttimeout() is not None: s.settimeout(S.getdefaulttimeout())
+        else: kept["__init__"](s, family, type, proto, fileno)
+    def connect(s, at):
+        if s not in wait: return kept["connect"](s, at)
+        host, port = at[:2]; ip = str(host)
+        if not _re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip): ip = lookup(ip, port)[0][4][0]
+        t = s.gettimeout(); r, f = beg(q="dial", ip=ip, port=int(port), wait=t or 20)
+        if f < 0: raise {"slow": S.timeout, "no": ConnectionRefusedError}.get(r.get("kind"), OSError)(errno.ETIMEDOUT if r.get("kind") == "slow" else errno.ECONNREFUSED, r.get("err", "つながりません"))
+        os.dup2(f, s.fileno(), False); os.close(f); s.settimeout(t)
+        for o in wait.pop(s):
+            try: kept["setsockopt"](s, *o)
+            except OSError: pass
+    def connect_ex(s, at):
+        if s not in wait: return kept["connect_ex"](s, at)
+        try: connect(s, at); return 0
+        except OSError as e: return e.errno or errno.ECONNREFUSED
+    def setsockopt(s, *o):
+        if s in wait: wait[s].append(o)
+        else: kept["setsockopt"](s, *o)
+    def bind(s, at):
+        if s in wait and tuple(at[:2]) in (("", 0), ("0.0.0.0", 0)): return
+        return kept["bind"](s, at)
+    own.__init__, own.connect, own.connect_ex, own.setsockopt, own.bind = init, connect, connect_ex, setsockopt, bind
+    S.getaddrinfo = lookup; S.gethostbyname = lambda h: lookup(h)[0][4][0]; S.gethostbyname_ex = lambda h: (h, [], [x[4][0] for x in lookup(h)]); S.has_ipv6 = False
+    def pip(*a):                                      # 部品は自分のフォルダーに入れる。ほかのプログラムは動かせないので、この中で動かす
+        import sysconfig
+        a = [x for x in a if x not in ("-q", "--quiet", "-U", "--user", "--upgrade", "--break-system-packages")] if a[:1] == ("install",) else list(a)
+        if a[:1] == ["install"]: a = ["install", "--user", "--break-system-packages", "--no-cache-dir", "--prefer-binary", "--no-warn-script-location", "--progress-bar", "off", "-q", *(["--upgrade"] if UP[0] else []), *a[1:]]
+        argv = sys.argv; sys.argv = ["pip"]
+        try:
+            from pip._internal.cli.main import main; n = main(["--isolated", "--disable-pip-version-check", "--no-input", *a])
+        except SystemExit as e: n = e.code or 0
+        finally: sys.argv = argv
+        p = os.path.join(os.environ["PYTHONUSERBASE"], "lib", "python%d.%d" % sys.version_info[:2], "site-packages")
+        if p not in sys.path: sys.path.insert(0, p)
+        importlib.invalidate_caches()
+        if a[:1] == ["install"]: print("（部品を入れました：%s）" % " ".join(x for x in a[1:] if x[0] != "-" and x != "off") if not n else "（部品を入れられませんでした）", flush=True)
+        return int(n or 0)
+    UP = [False]
+    def parts(x):
+        import shlex
+        try: x = [str(i) for i in x] if isinstance(x, (list, tuple)) else shlex.split(str(x))
+        except ValueError: return None
+        for i, w in enumerate(x[:4]):
+            if _re.fullmatch(r"(.*/)?pip[\d.]*", w): UP[0] = bool({"-U", "--upgrade"} & set(x)); return x[i + 1:]
+    def runs(name, was):
+        def f(x, *a, **k):
+            p = parts(x)
+            if not p: return was(x, *a, **k)
+            n = pip(*p)
+            if n and (k.get("check") or name in ("check_call", "check_output")): raise P.CalledProcessError(n, x)
+            return P.CompletedProcess(x, n, "" if k.get("text") else b"", "" if k.get("text") else b"") if name == "run" else (b"" if not k.get("text") else "") if name == "check_output" else n
+        return f
+    for n in ("run", "call", "check_call", "check_output"): setattr(P, n, runs(n, getattr(P, n)))
+    os.system = runs("system", os.system); builtins.__pip__ = lambda x: pip(*(parts(x) or []))
+    c["code"] = _re.sub(r"(?m)^([ \t]*)[!%]?[ \t]*((?:python3?[ \t]+-m[ \t]+)?pip3?[ \t]+(?:install|list|show)\b.*)$", lambda m: m[1] + "__pip__(" + repr(m[2]) + ")", c["code"])
 for n in ("japanize_matplotlib", "matplotlib_fontja"): sys.modules[n] = types.ModuleType(n)      # 日本語の字は、はじめから使える
-sys.argv = ["main.py"]; sys.path[:0] = [D, *c["see"][:1]]
+sys.argv = ["main.py"]; sys.path[:0] = [D, *[p for p in (D + "/.lib/lib/python%d.%d/site-packages" % sys.version_info[:2],) if os.path.isdir(p)], *c["see"][:1]]      # この返事の中で入れた部品も使える
 def trace(e):
     t = e.__traceback__
     while t and t.tb_frame.f_code.co_filename != "main.py": t = t.tb_next
@@ -1005,7 +1132,7 @@ def go(src):
 def pictures():
     if "matplotlib.pyplot" in sys.modules:
         import pocket_show; pocket_show.show()
-    got = sorted([os.path.join(r, f) for r, ds, fs in os.walk(".") if not ds.__setitem__(slice(None), [d for d in ds if d != ".mpl"]) for f in fs if f.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"))], key=os.path.getmtime)
+    got = sorted([os.path.join(r, f) for r, ds, fs in os.walk(".") if not ds.__setitem__(slice(None), [d for d in ds if d not in (".mpl", ".lib")]) for f in fs if f.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"))], key=os.path.getmtime)
     got = [p for p in got if os.path.getmtime(p) >= c["at"]][:4]
     if not got: return
     import io; from PIL import Image
@@ -1082,15 +1209,53 @@ def usage(d):
         except (OSError, ValueError, IndexError): pass
     return m, size_of(d)
 
-def jail(code, d, sec=60, stop=lambda: False, **more):
+def outside(ip):
+    """外の公開された場所か。この機械の中、社内の網、クラウドの内側の番号は断る"""
+    try: a = ipaddress.IPv4Address(ip)
+    except ValueError: return False
+    return a.is_global and not a.is_multicast
+
+def names(host):
+    try: return sorted({i[4][0] for i in socket.getaddrinfo(host, 80, socket.AF_INET, socket.SOCK_STREAM)})
+    except (OSError, UnicodeError): return []
+
+def dial(ip, port, wait): return socket.create_connection((ip, port), wait)
+
+def porter(s):
+    """閉じた場所のコードに頼まれて、外へつなぐ。行き先を確かめてから、つながった線だけを渡す"""
+    n = 0
+    with s:
+        while True:
+            line = None
+            try:
+                b = s.recv(5000)
+                if not b: return
+                q = json.loads(b); n += 1
+                if n > 2000: r = {"err": "通信の回数が多すぎます"}
+                elif q["q"] == "name":
+                    ips = [i for i in names(str(q["host"])[:253]) if outside(i)]
+                    r = {"ips": ips} if ips else {"err": "見つからないか、外の公開された場所ではありません"}
+                elif not outside(str(q["ip"])) or not 0 < int(q["port"]) < 65536: r = {"err": "この機械の内側にはつなげません", "kind": "no"}
+                else:
+                    try: line = dial(str(q["ip"]), int(q["port"]), min(20, max(1, float(q["wait"])))); line.settimeout(None); r = {}
+                    except OSError as e: r = {"err": "時間内に返事がありません" if isinstance(e, TimeoutError) else "つながりません", "kind": "slow" if isinstance(e, TimeoutError) else "no"}
+                if line: socket.send_fds(s, [b"{}"], [line.fileno()])
+                else: s.send(json.dumps(r).encode())
+            except (OSError, ValueError, KeyError, TypeError): return
+            finally:
+                if line: line.close()
+
+def jail(code, d, sec=60, stop=lambda: False, net=False, **more):
     """閉じた場所で1回動かす。(終わりの番号, 出力, かかった秒, 止めた理由)"""
     try: free = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read()).group(1)) * 1024
     except (OSError, AttributeError): free = 4e9
     mem = int(min(4e9, max(1.2e9, free * .5)))
     env = {"PATH": "/usr/bin:/bin", "HOME": d, "TMPDIR": d, "LANG": "C.UTF-8", "TZ": os.environ.get("TZ", ""), "MPLBACKEND": "module://pocket_show", "MPLCONFIGDIR": d + "/.mpl",
-           "OPENBLAS_NUM_THREADS": "4", "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4", "MALLOC_ARENA_MAX": "2", "PYTHONIOENCODING": "utf-8:replace", "CUDA_VISIBLE_DEVICES": "", "NVIDIA_VISIBLE_DEVICES": "none"}
+           "OPENBLAS_NUM_THREADS": "4", "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4", "MALLOC_ARENA_MAX": "2", "PYTHONIOENCODING": "utf-8:replace", "CUDA_VISIBLE_DEVICES": "", "NVIDIA_VISIBLE_DEVICES": "none", **({"PYTHONUSERBASE": d + "/.lib"} if net else {})}
+    ours, door = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET) if net else (None, None)
     t0, why, head, tail, size = time.time(), "", [], b"", [0, 0]
-    p = subprocess.Popen([sys.executable, "-I", "-B", "-c", JAIL], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={k: v for k, v in env.items() if v}, cwd="/", start_new_session=True)
+    p = subprocess.Popen([sys.executable, "-I", "-B", "-c", JAIL], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={k: v for k, v in env.items() if v}, cwd="/", start_new_session=True, pass_fds=[door.fileno()] if net else [])
+    if net: more["door"] = door.fileno(); threading.Thread(target=porter, args=(ours,), daemon=True).start()
     def read():
         nonlocal tail
         while True:
@@ -1103,6 +1268,7 @@ def jail(code, d, sec=60, stop=lambda: False, **more):
     r = threading.Thread(target=read, daemon=True); r.start()
     try: p.stdin.write(json.dumps({"code": code, "dir": d, "uid": box_uid[0], "sec": sec, "mem": mem, "see": [HOME + "/lib"], "at": t0 - .02, **more}).encode()); p.stdin.close()
     except OSError: pass
+    if net: door.close()
     look = 0
     while p.poll() is None and not why:
         time.sleep(.03); t = time.time()
@@ -1112,7 +1278,7 @@ def jail(code, d, sec=60, stop=lambda: False, **more):
         elif t - look > .5:
             look = t; m, n = usage(d)
             if m > mem: why = "記憶の量を使いすぎたので止めました"
-            elif n > 300_000_000: why = "ファイルが大きすぎるので止めました"
+            elif n > (2_000_000_000 if net else 300_000_000): why = "ファイルが大きすぎるので止めました"
     used = round(time.time() - t0, 1)
     if why: p.kill()
     p.wait(); sweep(); r.join(3)
@@ -1223,14 +1389,16 @@ OSASK = {"environ", "getenv", "environb", "putenv", "kill", "killpg", "chmod", "
 OUTSIDE = re.compile(r"^\s*(?:file:|~(?:/|$|[a-z]\w*/)|/(?:content|root|etc|proc|sys|dev|var|usr|home|tmp|opt|mnt|run|bin|sbin|lib|lib64|boot|srv|tools|datalab|kaggle)(?:/|$))|(?:^|/)\.\./")
 WEB = re.compile(r"^\s*(?:https?|ftp|s3|gs|wss?)://", re.I)
 BLOB = re.compile(r"^(?:[A-Za-z0-9+/_=-]{160,}|(?:[0-9a-fA-F]{2}[\s:,]?){120,}|(?:\\x[0-9a-fA-F]{2}){40,})$")
+PIPS = re.compile(r"^([ \t]*)[!%]?[ \t]*(?:python3?[ \t]+-m[ \t]+)?pip3?[ \t]+(?:install|list|show)\b.*$", re.M)
 def inspect_code(src):
-    """("ok"・"ask"・"no"・"bad", 理由)。no は、閉じた場所では動かしようがないもの"""
+    """("ok"・"net"・"ask"・"no"・"bad", 理由)。net は外へつなぐもの、no は、閉じた場所では動かしようがないもの"""
     if len(src) > 30_000: return "ask", "コードがとても長い"
-    m = re.search(r"^\s*(?:[!%]\s*\w+|(?:pip3?|apt(?:-get)?)\s+install\b).*$", src, re.M)
-    if m: return "no", "部品を入れたり、ほかのプログラムを動かしたりはできません"
+    src, got = PIPS.subn(lambda m: m[1] + "pass", src)
+    if re.search(r"^\s*(?:[!%]\s*\w+|apt(?:-get)?\s+install\b).*$", src, re.M): return "no", "ほかのプログラムは動かせません"
     try: tree = ast.parse(src)
     except (SyntaxError, ValueError, RecursionError, MemoryError) as e: return "bad", f"{type(e).__name__}: {e}"[:300]
-    no, ask, nick, files = [], [], {}, False
+    no, ask, nick, files, web = [], [], {}, False, ["部品を追加する"] if got else []
+    pips = re.search(r"pip3?\W+install\b", src); web += ["部品を追加する"] if pips else []
     try: nodes = list(ast.walk(tree))
     except RecursionError: return "ask", "コードの作りが複雑すぎて点検できない"
     for n in nodes:
@@ -1240,7 +1408,8 @@ def inspect_code(src):
     def lib(name, whole):
         top = name.split(".")[0]
         if whole.startswith(("urllib.parse", "urllib.error", "http.HTTPStatus", "google.colab")) and not whole.startswith("google"): return
-        if top in NET: no.append("インターネットへの通信はできません")
+        if top in NET: web.append("インターネットにつなぐ")
+        elif top == "subprocess" and pips: pass
         elif top in RUNS: no.append(f"{top} は、ここでは使えません")
         elif top in HIDE: ask.append(f"動きを隠せる部品（{top}）を使っている")
         elif top not in FINE:
@@ -1249,7 +1418,8 @@ def inspect_code(src):
             except (ValueError, ImportError): there = None
             if there: ask.append(f"見なれない部品（{top[:30]}）を使っている")
     def bit(name):
-        if name in OSNO: no.append("ほかのプログラムは動かせません")
+        if name == "system" and pips: pass
+        elif name in OSNO: no.append("ほかのプログラムは動かせません")
         elif name in OSASK: ask.append(f"機械の設定や外のファイルに触れる命令（os.{name}）がある")
     for n in nodes:
         if isinstance(n, ast.Import):
@@ -1266,12 +1436,12 @@ def inspect_code(src):
             if n.attr in UNDER and not (n.attr == "modules" and base != "sys"): ask.append(f"動きを隠せる書き方（{n.attr}）がある")
             elif base in ("os", "posix", "os.path"): bit(n.attr)
             elif n.attr in ("home", "expanduser"): ask.append("自分のフォルダーの外を指している")
-            elif n.attr in ("system", "popen", "Popen", "check_output") and base != "platform": no.append("ほかのプログラムは動かせません")
-            elif n.attr in ("read_pickle", "load_dataset", "fetch_openml", "read_clipboard", "ctypeslib"): (no if n.attr in ("load_dataset", "fetch_openml") else ask).append("インターネットから取る命令がある" if n.attr in ("load_dataset", "fetch_openml") else f"動きを隠せる命令（{n.attr}）がある")
+            elif n.attr in ("system", "popen", "Popen", "check_output") and base != "platform" and not pips: no.append("ほかのプログラムは動かせません")
+            elif n.attr in ("read_pickle", "load_dataset", "fetch_openml", "read_clipboard", "ctypeslib"): (web if n.attr in ("load_dataset", "fetch_openml") else ask).append("インターネットにつなぐ" if n.attr in ("load_dataset", "fetch_openml") else f"動きを隠せる命令（{n.attr}）がある")
         elif isinstance(n, ast.Call):
             f = n.func; name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
             texts = [x.value for a in [*n.args, *[k.value for k in n.keywords]] for x in ast.walk(a) if isinstance(x, ast.Constant) and isinstance(x.value, str)]
-            if re.match(r"read_|open$|urlopen|get$|imread|loadtxt|genfromtxt|load$|urlretrieve", name) and any(WEB.match(t) for t in texts): no.append("インターネットへの通信はできません")
+            if re.match(r"read_|open$|urlopen|get$|imread|loadtxt|genfromtxt|load$|urlretrieve", name) and any(WEB.match(t) for t in texts): web.append("インターネットにつなぐ")
             if name in ("getattr", "setattr", "delattr", "attrgetter", "methodcaller") and isinstance(f, ast.Name):
                 k = n.args[0 if name in ("attrgetter", "methodcaller") else 1] if len(n.args) > (0 if name in ("attrgetter", "methodcaller") else 1) else None
                 if not (isinstance(k, ast.Constant) and isinstance(k.value, str)): ask.append(f"名前を組み立てて呼び出している（{name}）")
@@ -1286,6 +1456,9 @@ def inspect_code(src):
             elif len(v) < 300 and OUTSIDE.search(v): ask.append("自分のフォルダーの外を指している")
         elif isinstance(n, (ast.List, ast.Tuple)) and len(n.elts) > 300 and all(isinstance(e, ast.Constant) and isinstance(e.value, int) and 0 <= e.value < 256 for e in n.elts) and re.search(r"\b(bytes|bytearray|chr)\b", src): ask.append("中身の読めない長い数字の並びがある")
     if no: return "no", no[0]
+    if web:
+        to = list(dict.fromkeys(h for n in nodes if isinstance(n, ast.Constant) and isinstance(n.value, str) and WEB.match(n.value) for h in re.findall(r"^\s*\w+://([\w.-]+)", n.value)))[:3]
+        return "net", "、".join(list(dict.fromkeys([*(x + ("（" + "、".join(to) + "）" if to and x[0] == "イ" else "") for x in web), *ask]))[:4])
     if ask: return "ask", "、".join(list(dict.fromkeys(ask))[:3])
     if files and not pybox["files"]: return "ask", "このColabではフォルダーの外を閉じきれず、ファイルを触るコードがある"
     if not pybox["net"]: return "ask", "このColabでは通信を閉じきれない"
@@ -1322,8 +1495,10 @@ def run_python(g, code=""):
     r = {"code": code[:20000], "state": "check", "why": "", "out": "", "sec": 0, "chk": 0, "pics": 0, "at": len(g["text"])}; g["runs"].append(r)
     if g["py"] == "turbo":                            # 点検も確認もしない。閉じきれないColabでだけ、だまって動かさずに聞く
         shut = [n for k, n in (("net", "通信"), ("files", "フォルダーの外")) if not pybox[k]]
-        how, why = ("ask", "turboですが、このColabでは" + "と".join(shut) + "を閉じきれない") if shut else ("ok", "")
-    else: act(g, "コードを点検しています"); how, why = inspect_code(code)
+        how, why = ("ask", "turboですが、このColabでは" + "と".join(shut) + "を閉じきれない") if shut else ("ok", ""); net = True
+    else:
+        act(g, "コードを点検しています"); how, why = inspect_code(code); net = how == "net" or g["py"] == "ask"
+        if how == "net": how = "ask"
     if how == "bad": mark(g, r, state="bad", out=why); return "コードの書き方に誤りがあります。直して、もう一度実行してください。\n" + why
     if how == "no": mark(g, r, state="no", why=why); return f"実行しませんでした。{why}。別の書き方にするか、実行せずに答えてください。"
     if how == "ok" and g["py"] != "turbo":
@@ -1341,7 +1516,7 @@ def run_python(g, code=""):
     mark(g, r, state="run"); act(g, "コードを実行しています")
     if not g["dir"]: g["dir"] = room_for()
     shutil.rmtree(g["dir"] + "/.pic", ignore_errors=True)
-    n, o, sec, stopped = jail(code, g["dir"], 60, lambda: g["stop"], loose=how == "ask")
+    n, o, sec, stopped = jail(code, g["dir"], 180 if net else 60, lambda: g["stop"], net=net, loose=how == "ask")
     pics = shots(g["dir"]) if len(g["pics"]) < 8 else []; g["pics"] += pics
     show = o if len(o) <= 6000 else o[:3000] + "\n…（長いので省きました）…\n" + o[-2800:]
     mark(g, r, state="stop" if stopped else "err" if n else "done", why=stopped, out=show, sec=sec, pics=len(pics)); g["ran"] += 1
@@ -1355,8 +1530,14 @@ def run_python(g, code=""):
 def tool(name, about, **props):
     return {"type": "function", "function": {"name": name, "description": about, "parameters": {"type": "object", "properties": props, "required": [next(iter(props))]}}}
 WHERE = {"type": "string", "description": "見つかったページのアドレスか、L1 のようなリンクの番号"}
+REACH = {"turbo": "インターネットにもつながり、requestsでの取得や pip install ができる。確認は出ず、すぐに動く。1回180秒まで。",
+         "auto": "計算だけなら確認なしで動く。インターネットにもつながる（requestsでの取得、pip install）が、そのときは先に利用者へ確認が出るので、要るときだけ使う。1回60秒、通信するときは180秒まで。",
+         "ask": "毎回、動かす前に利用者へ確認が出る。インターネットにもつながり、requestsでの取得や pip install ができる。1回180秒まで。"}
+def tell(g, t):
+    x = TOOLS[t][2]
+    return x if t != "run_python" else {**x, "function": {**x["function"], "description": x["function"]["description"].replace("{net}", REACH.get(g["py"], "") + "ほかのプログラムの起動と、この機械の内側への通信はできない。")}}
 TOOLS = {      # 道具を足すときは、ここに並べる
-    "run_python": (run_python, {"code": "code"}, tool("run_python", "Pythonのコードを動かして、出力を受け取る。計算、集計、データの処理、グラフ作りに使う。インターネットは使えない。標準ライブラリ、numpy、pandas、matplotlib、scipy、sympy、scikit-learnなどが使える。1回60秒まで。変数は次の実行に残らない。",
+    "run_python": (run_python, {"code": "code"}, tool("run_python", "Pythonのコードを動かして、出力を受け取る。計算、集計、データの処理、グラフ作りに使う。{net}標準ライブラリ、numpy、pandas、matplotlib、scipy、sympy、scikit-learnなどが使える。変数は次の実行に残らない。",
                    code={"type": "string", "description": "そのまま動くPythonのコード全体。結果は print で出し、グラフは plt.show() で見せる。CSVなどのファイルを作るときは、フォルダー名を付けずに書く。書いたファイルは利用者に渡る"})),
     "web_search": (web_search, {"query": "q"}, tool("web_search", "ウェブを検索し、番号つきの結果を返す。新しい情報や、確かでない事実を調べるときに使う。",
                    query={"type": "string", "description": "検索する言葉。短く、大事な語だけ"})),
@@ -1400,7 +1581,7 @@ def stream(g, msgs, think, extra, choice):
     if (want or {}).get("model") in Q4: par.update(min_p=.01, presence_penalty=1.5)      # 小さい圧縮のQwen4は、同じことをくり返しやすい
     if g["code"]: par = dict(temperature=.6 if think else .3, top_p=.9)      # ソースを写すときに言葉を変えさせない
     if "run_python" in g["tools"] and (g["runs"] or SUMMY.search(g["asked"][-1] if g["asked"] else "")): par.pop("presence_penalty", None); par["temperature"] = min(par["temperature"], .6)      # コードの中の言葉を、くり返しとして避けさせない
-    if g["tools"]: par.update(tools=[TOOLS[t][2] for t in g["tools"]], tool_choice=choice, parallel_tool_calls=False)
+    if g["tools"]: par.update(tools=[tell(g, t) for t in g["tools"]], tool_choice=choice, parallel_tool_calls=False)
     while True:
         b = dict(messages=past(g, msgs) + extra, stream=True, return_progress=True, timings_per_token=True, top_k=20, max_tokens=8192 if think else 4096 if "run_python" in g["tools"] else 3072,
                  chat_template_kwargs=how(think), **par)
@@ -1817,7 +1998,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30o',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30p',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -2104,7 +2285,7 @@ function spent(x){                            // 測った時間だけを出す
   if(!x||x.total==null)return'';const a=[];
   if(x.borrow)a.push('GPUを借りる '+span(x.borrow));
   a.push(x.gb?'取り寄せ '+span(x.download)+'（'+x.gb.toFixed(1)+'GB、毎秒'+Math.round(x.gb*1000/Math.max(.1,x.download))+'MB）':'取り寄せなし');
-  a.push('GPUに読み込む '+span(x.load));if(x.warm)a.push('試しの返事 '+span(x.warm));const all=x.all||x.total,rest=all-(x.borrow||0)-(x.download||0)-(x.load||0)-(x.warm||0);if(rest>=1)a.push('そのほか '+span(rest));
+  if(x.wait>=3)a.push('GPU用の部品の組み立て '+span(x.wait));a.push('GPUに読み込む '+span(x.load));if(x.warm)a.push('試しの返事 '+span(x.warm));const all=x.all||x.total,rest=all-(x.borrow||0)-(x.download||0)-(x.load||0)-(x.warm||0)-(x.wait>=3?x.wait:0);if(rest>=1)a.push('そのほか '+span(rest));
   return'起動に'+span(all)+'：'+a.join('、')+(x.tps?'。返事の速さは約'+x.tps.toFixed(0)+' tok/s':'')}
 async function resume(){                     // 前に起動したままのGPUがあれば、つなぎ直す
   if(!live()||rt.s!=='off')return;
@@ -2489,7 +2670,7 @@ $('signout').onclick=()=>{if(rt.held||!['off','error'].includes(rt.s)&&!rt.fake)
   const v=tok?.v;forget();ls.set('signed',false);S.mode='sample';saveS();rt={s:'off'};if(v)fetch(REVOKE,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:v})}).catch(()=>{});cur=null;draw();paint();close();toast('サインアウトしました')};
 $('mode').onchange=e=>mode(e.target.value);$('connect').onclick=()=>{if(rt.s==='error'&&!rt.held)rt={s:'off'};mode('colab')};
 $('think').onclick=()=>{S.think=!S.think;saveS();paint()};
-const pyPaint=()=>{const n=$('pynote'),k=rt.s==='ready'&&!rt.fake&&rt.py?.on&&!(rt.py.net&&rt.py.files);n.hidden=S.py!=='turbo';n.textContent='点検も確認もせず、すぐに動かします。通信と、専用フォルダーの外は閉じたままです。'+(k?'いまのColabではそこを閉じきれないため、動かす前に聞きます。':'')};
+const pyPaint=()=>{const n=$('pynote'),k=rt.s==='ready'&&!rt.fake&&rt.py?.on&&!(rt.py.net&&rt.py.files);n.hidden=!S.py;n.textContent={auto:'インターネットを使うコードと、部品の追加は、動かす前に聞きます。',ask:'「実行」を押すと、インターネットも使えます。',turbo:'点検も確認もせず、すぐに動かします。インターネットにもつながります。知らないサイトを読ませるときは、autoが安心です。'}[S.py]+(S.py==='turbo'&&k?'いまのColabではそこを閉じきれないため、動かす前に聞きます。':'')};
 $('py').onchange=e=>{S.py=e.target.value;saveS();pyPaint()};
 $('bell').onclick=()=>ringer?bellOff():bellOn();
 $('belltest').onclick=async()=>{bellState('test');try{const v=await real.op('chime',await withBell({}),'ctl');toast(v.ok?'8秒後に送ります。いまアプリを閉じてみてください':'送れませんでした')}catch(e){toast(explain(e).message)}};
