@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-QGtfZzTce+1c4CYGhiuTG5mIngn+pOWJFcT5xeLzXW8='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-A8ijXuMBdZ91Ezw2UB6Wu8eX6HbmJFNH5ZBqe/o14ro='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -25,6 +25,7 @@ button,input,textarea,select{font:inherit;color:inherit}
 button{background:none;border:0;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 :focus-visible{outline:2px solid var(--red);outline-offset:2px}
 svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
+.kb body{position:fixed;left:0;top:0;width:100%;height:var(--vh);transform:translateY(var(--vt))}.kb footer{padding-bottom:8px}
 #app{height:100%;display:flex;flex-direction:column;max-width:780px;margin:auto}
 header{display:flex;align-items:center;gap:4px;padding:calc(6px + env(safe-area-inset-top,0px)) 8px 6px;border-bottom:1px solid var(--line)}
 .ic{width:44px;height:44px;display:grid;place-items:center;border-radius:50%;flex:none}
@@ -1812,7 +1813,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30m',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30n',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -2094,12 +2095,12 @@ async function tune(depths){                  // 先読みの深さを変えて�
 const benchText=b=>b.map(([n,t])=>(n?'先読み'+n+'つ':'先読みなし')+' '+t.toFixed(1)+' tok/s').join('、');
 const others=()=>MODELS.filter(m=>(GPUS[rt.gpu]?.gb||0)>=(m.id==='flash'?75:0)&&(m.id!=='custom'||S.repo&&S.quant)).map(m=>wantOf(m.id)).filter(w=>!rt.want||shelfOf(w)!==shelfOf(rt.want));
 const shelfOf=w=>w.model==='custom'?w.repo+'/'+w.quant:w.model+(w.light?'-light':'');
-const span=s=>s>=60?Math.floor(s/60)+'分'+Math.round(s%60)+'秒':s>=10?Math.round(s)+'秒':(+s).toFixed(1)+'秒';
+const span=s=>(s=+s,s>=59.5)?(s=Math.round(s),Math.floor(s/60)+'分'+(s%60?s%60+'秒':'')):s>=10?Math.round(s)+'秒':(+s).toFixed(1)+'秒';
 function spent(x){                            // 測った時間だけを出す
   if(!x||x.total==null)return'';const a=[];
   if(x.borrow)a.push('GPUを借りる '+span(x.borrow));
   a.push(x.gb?'取り寄せ '+span(x.download)+'（'+x.gb.toFixed(1)+'GB、毎秒'+Math.round(x.gb*1000/Math.max(.1,x.download))+'MB）':'取り寄せなし');
-  a.push('GPUに読み込む '+span(x.load));if(x.warm)a.push('試しの返事 '+span(x.warm));const all=x.all||x.total,rest=all-(x.borrow||0)-(x.download||0)-(x.load||0);if(rest>=1)a.push('そのほか '+span(rest));
+  a.push('GPUに読み込む '+span(x.load));if(x.warm)a.push('試しの返事 '+span(x.warm));const all=x.all||x.total,rest=all-(x.borrow||0)-(x.download||0)-(x.load||0)-(x.warm||0);if(rest>=1)a.push('そのほか '+span(rest));
   return'起動に'+span(all)+'：'+a.join('、')+(x.tps?'。返事の速さは約'+x.tps.toFixed(0)+' tok/s':'')}
 async function resume(){                     // 前に起動したままのGPUがあれば、つなぎ直す
   if(!live()||rt.s!=='off')return;
@@ -2393,17 +2394,30 @@ function names(){
     r.append(a,x);box.append(r)});
 }
 
-/* ---- 画面のずれ。iOSでは、キーボードを閉じたあとに画面が上へずれたまま残ることがある。キーボードが出ていないときだけ、ずれた分を戻す ---- */
-let slid=0,slidAt=0,told1=false;const vv=window.visualViewport;
+/* ---- キーボードと画面のずれ。キーボードが出ている間は、見えている範囲にぴったり合わせて、入力欄をキーボードのすぐ上に置く。
+   iOSでは、閉じたあとに画面が上へずれたまま残ることがあるので、そのときだけ戻す。文字の欄を選んでいる間は、iOSの動きを打ち消さない ---- */
+let slid=0,slidAt=0,told1=false,told2=false;const vv=window.visualViewport,root=document.documentElement;
+const field=()=>{const a=document.activeElement;return a&&!a.readOnly&&(a.tagName==='TEXTAREA'||a.tagName==='INPUT'&&a.type==='text')?a:null};
+function fit(){                              // 見えている範囲に合わせる
+  const b=document.body,h=Math.round(vv.height)+'px',was=root.style.getPropertyValue('--vh'),fresh=!root.classList.contains('kb')||was!==h,end=near(),f=field();
+  if(slid){slid=0;b.style.transform=''}
+  root.style.setProperty('--vh',h);if(fresh)root.style.setProperty('--vt',vv.offsetTop+'px');root.classList.add('kb');
+  const d=vv.offsetTop-b.getBoundingClientRect().top;if(Math.abs(d)>1)root.style.setProperty('--vt',(parseFloat(root.style.getPropertyValue('--vt'))||0)+d+'px');
+  if(!fresh)return;if(end)bottom(true);
+  const s=f?.closest('.sheet,main');if(s){const r=f.getBoundingClientRect(),q=s.getBoundingClientRect();if(r.bottom>q.bottom-12||r.top<q.top+12)s.scrollTop+=r.height>q.height-24?r.top-q.top-12:r.bottom>q.bottom-12?r.bottom-q.bottom+12:r.top-q.top-12}
+  if(!told2){told2=true;jot('キーボード',Math.round(vv.offsetTop)+'+'+h,innerHeight+'/'+root.clientHeight,Math.round($('text').getBoundingClientRect().bottom))}}
 function settle(){
-  if(!vv||document.hidden)return;clearTimeout(slidAt);const open=vv.height<innerHeight-120||vv.scale>1.05,b=document.body;
-  if(!open&&(scrollY||document.documentElement.scrollTop||b.scrollTop)){scrollTo(0,0);document.documentElement.scrollTop=b.scrollTop=0}
-  const off=open?0:Math.round(Math.max(vv.offsetTop,slid-b.getBoundingClientRect().top)),to=off>1&&off<innerHeight/2?off:0;
+  if(!vv||document.hidden||vv.scale>1.05)return;clearTimeout(slidAt);const f=field(),b=document.body;
+  if(vv.height<innerHeight-120||f&&vv.height<root.clientHeight-120){fit();return}
+  if(root.classList.contains('kb')){const end=near();root.classList.remove('kb');if(end)bottom(true)}
+  if(f){if(slid){slid=0;b.style.transform=''}return}
+  if(scrollY||root.scrollTop||b.scrollTop){scrollTo(0,0);root.scrollTop=b.scrollTop=0}
+  const off=Math.round(Math.max(vv.offsetTop,slid-b.getBoundingClientRect().top)),to=off>1&&off<innerHeight/2?off:0;
   if(to!==slid){slid=to;b.style.transform=to?`translateY(${to}px)`:'';if(to&&!told1){told1=true;jot('画面のずれ',to+'px',Math.round(vv.offsetTop),Math.round(vv.height)+'/'+innerHeight)}}
   if(slid)slidAt=setTimeout(settle,600)}
-const settles=()=>{for(const t of [0,150,400,900])setTimeout(settle,t)};
+const settles=()=>{for(const t of [0,150,400,900,1600])setTimeout(settle,t)};
 if(vv){vv.addEventListener('resize',settles);vv.addEventListener('scroll',settles)}
-for(const e of ['focusout','scroll','pageshow','orientationchange'])addEventListener(e,settles,{passive:true});document.addEventListener('visibilitychange',settles);
+for(const e of ['focusin','focusout','scroll','pageshow','orientationchange'])addEventListener(e,settles,{passive:true});document.addEventListener('visibilitychange',settles);
 
 /* ---- 新しい版。勝手には切り替えない ---- */
 let newer=null,looked=0,moving=false;
