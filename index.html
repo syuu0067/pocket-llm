@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-OuJtc+Wfvu60zdqjJQI7I2e83WpqyedfQVhPstRkto0='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-yK6J6OCBp2bJfBRJWiEFPFvALNQb0mGIbT4OiLNBCSo='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -168,6 +168,9 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
   <label class="fl">つなぐ先<select id="mode"><option value="sample">見本</option><option value="colab">Google Colab</option></select></label>
   <label class="fl">Pythonの実行<select id="py"><option value="auto">おまかせ（あやしいときだけ聞く）</option><option value="ask">毎回きく</option><option value="">使わない</option></select></label>
   <label class="fl">返事の先読み（速くする仕組み）<select id="spec"><option value="">おまかせ</option><option value="0">使わない</option></select></label>
+  <button class="big sub" id="bell">終わったら通知する</button>
+  <button class="big sub" id="belltest" hidden>通知を試す（8秒後に届きます）</button>
+  <p class="note" id="bellnote"></p>
   <button class="big sub" id="copylog">記録をコピー</button>
   <button class="big sub" id="opengoogle">Googleとの接続</button>
   <button class="big sub" id="closeset">閉じる</button>
@@ -417,8 +420,9 @@ def setup(w):
         except (OSError, ValueError): caps = {}
         times.update(load=round(time.time() - t1, 1), total=round(time.time() - t0, 1)); print("times", json.dumps(times), st["env"], flush=True)
         say(stage="ready", file=os.path.basename(gguf), quant=q, ctx=ctx, tools=caps.get("supports_tool_calls", True))
+        if all(g["done"] for g in gens.values()): ring("ready")      # 先に書いた質問があれば、その返事のほうで知らせる
     except Oops as e:
-        say(stage="error", msg=str(e))
+        say(stage="error", msg=str(e)); ring("ready")
     except Exception as e:
         say(stage="error", msg=f"{type(e).__name__}: {e}"[:300])
 
@@ -459,6 +463,7 @@ def worker():
             if g: g.update(go=True, t=time.time(), ctx=st.get("ctx", 8192)); cv.notify_all()
         if job: retune(job); continue
         run(g, *g.pop("args"))
+        if not g["stop"]: ring(g["id"])
         t = g.get("tm") or {}; hits["n"] += t.get("draft_n", 0); hits["ok"] += t.get("draft_n_accepted", 0)
         if st.get("spec") and hits["n"] >= 150 and hits["ok"] < hits["n"] * .2 and st["stage"] == "ready":     # 外れてばかりの先読みは、かえって遅い
             st["why"] = "先読みが当たらないので、使わない形に直しました"; retune([0])
@@ -1192,7 +1197,7 @@ def run_python(g, code=""):
             why, r["chk"] = judge(g, code); how = "ask" if why else "ok"
     if g["stop"]: return ""
     if how == "ask":
-        g["yes"] = None; mark(g, r, state="ask", why=why); act(g, "実行してよいか、返事を待っています"); end = time.time() + 600
+        g["yes"] = None; mark(g, r, state="ask", why=why); ring(g["id"]); act(g, "実行してよいか、返事を待っています"); end = time.time() + 600
         with cv:
             while g["yes"] is None and not g["stop"] and time.time() < end: cv.wait(1)
         if not g["yes"]:
@@ -1405,7 +1410,7 @@ def sync(b):
     for x in b.get("new") or []:
         with cv:
             if x["id"] in gens: continue              # 同じ番号の送り直しは二重に作らない
-            gens[x["id"]] = dict(text="", think=0, first=None, done=False, err="", cut=False, stop=False, go=False, tools=[], refs=[], src=[], since=0, warn=[], read=set(), may=set(),
+            gens[x["id"]] = dict(id=x["id"], text="", think=0, first=None, done=False, err="", cut=False, stop=False, go=False, tools=[], refs=[], src=[], since=0, warn=[], read=set(), may=set(),
                                  tried=0, hits=0, shut=False, why="", act="", list={}, code=False, runs=[], pics=[], rv=0, ran=0, yes=None, never=False, dir="", asked=[], py="", t=time.time(), ctx=8192,
                                  args=(x["messages"], bool(x.get("think")), bool(x.get("web")), x.get("links") or [], str(x.get("day") or ""), x.get("py") if x.get("py") in ("auto", "ask") else ""))
             for k in [k for k, g in gens.items() if g["done"]][:max(0, len(gens) - 40)]: gens.pop(k)
@@ -1432,6 +1437,33 @@ def sync(b):
             if send: out[k]["pics"] = send
         return {"stage": st["stage"], "msg": st["msg"], "spec": st.get("spec", 0), "why": st.get("why", ""), "r": out}
 
+# ---- 終わった合図。利用者が通知を入れたときだけ、iPhoneなどの通知の窓口へ、中身のない合図を送る ----
+BELLS = (".push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com")
+bell, eyes = {}, {}
+def bell_ok(p): return p.scheme == "https" and not p.port and not p.username and any((p.hostname or "").endswith(x) for x in BELLS)
+
+def chime():
+    """合図を1回送る。文章も、会話の番号も付けない。署名は電話の側で済ませてあり、鍵はここに来ない"""
+    p = urllib.parse.urlsplit(str(bell.get("url")))
+    if not bell_ok(p): return 0
+    c = http.client.HTTPSConnection(p.hostname, timeout=15)
+    try:
+        c.request("POST", p.path + ("?" + p.query if p.query else ""), b"", {"TTL": "3600", "Urgency": "high", "Topic": "pocket", "Authorization": f"vapid t={bell['jwt']}, k={bell['key']}", "Content-Length": "0"})
+        a = c.getresponse(); why = a.read(300).decode("utf-8", "replace") if a.status >= 300 else ""
+        print("bell", a.status, why, flush=True)
+        if a.status in (404, 410): bell.clear()
+        return a.status
+    except (OSError, http.client.HTTPException, ValueError) as e: print("bell", type(e).__name__, flush=True); return -1
+    finally: c.close()
+
+def ring(k, wait=15):
+    """しばらく待っても画面で見た知らせが来なければ、合図を送る"""
+    t = time.time()
+    def go():
+        time.sleep(wait)
+        if bell and eyes.get(k, 0) < t and st["stage"] != "off": say(rang=chime())
+    if bell: threading.Thread(target=go, daemon=True).start()
+
 def leave():
     """GPUを返す。返せなくてもモデルは止める"""
     say(stage="off")
@@ -1447,6 +1479,7 @@ BUSY = ("gpu", "download", "load", "tune")
 def ops(op, b):
     global want, idle, touched
     if op != "status": touched = time.time()
+    if "bell" in b: bell.clear(); bell.update({k: str(v)[:1500] for k, v in (b.pop("bell") or {}).items() if k in ("url", "jwt", "key")})
     if st["stage"] == "off" and op not in ("status", "setup"): return {"off": True}
     if op == "setup":
         idle = b.get("idle", idle)
@@ -1472,6 +1505,11 @@ def ops(op, b):
             g["stop"] = True
             if not g["go"]: g["done"] = True
         return {"ok": True}
+    if op == "seen":
+        eyes[str(b["id"])] = time.time()
+        while len(eyes) > 60: eyes.pop(next(iter(eyes)))
+        return {"ok": True}
+    if op == "chime": ring("test", 8); return {"ok": bool(bell)}
     if op == "answer":                                # 止めて聞いたコードへの、利用者の返事
         g = gens.get(b["id"])
         with cv:
@@ -1608,7 +1646,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30h',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30i',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -1787,7 +1825,7 @@ async function boot(b){                      // b は、前に始めて途中で
         set({name:r.name||rt.name,t:Date.now(),step:1,borrow:(Date.now()-t0)/1000});if(!rt.fake)ls.set('mine',rt.name);last=null;break}
       catch(e){last=e;if(e.kind!=='full')drop(L,'runtimes/'+x.id);if(['net','auth','slow','setup'].includes(e.kind)||!ok())break}}
     if(last){ls.set('boot',null);if(b&&last.kind==='full'&&ok())return boot();throw last}
-    let v;for(let i=0;;i++){try{v=await L.begin({want,idle:S.idle});break}catch(e){          // 借りた直後は、まだつながらないことがある
+    let v;for(let i=0;;i++){try{v=await L.begin(await withBell({want,idle:S.idle}));break}catch(e){          // 借りた直後は、まだつながらないことがある
       if(!ok())return;if(e.away){await seen();i--;continue}if(i>4||!['gone','net','slow'].includes(e.kind))throw e;await sleep(4000+3000*i)}}
     set({reach:(Date.now()-rt.t)/1000,up:true});ls.set('boot',null);flush();
     await follow(L,v,my);
@@ -1804,12 +1842,13 @@ async function follow(L,v,my){
     if(v.stage==='ready'){
       if(!rt.fake&&v.ver!==VER&&!(ls.get('open')||[]).length){   // 前の版で起動したGPU。モデルは残して、中の係だけを入れ替える
         let w;for(let i=0;i<2&&w?.ver!==VER;i++){try{w=await L.renew(S.idle)}catch(e){jot('中の係',e.message);if(e.kind!=='net')break}if(my!==turn)return}
+        if(ringer&&w?.ver===VER)L.op('idle',await withBell({idle:S.idle}),'ctl').catch(()=>{});
         jot('中の係',w?.ver===VER?'入れ替え':'入れ替えできず '+(w?.ver||'前の版'));if(w?.ver!==VER)throw new Err('このGPUは、前の版のまま動いています。返して、起動し直してください','agent');
         v=w;if(v.stage!=='ready')continue}
       const x=v.times||{};if(rt.t0){x.all=(Date.now()-rt.t0)/1000;x.borrow=rt.borrow;x.reach=rt.reach;jot('起動の時間',JSON.stringify(x),v.env||'')}
       if(v.bench&&rt.testing){S.spec={...S.spec,[shelfOf(rt.want||S)]:v.spec};saveS();toast(benchText(v.bench));jot('速さの測定',JSON.stringify(v.bench))}
       if(v.why&&v.spec===0){S.spec={...S.spec,[shelfOf(rt.want||S)]:0};saveS()}
-      set({s:'ready',up:true,times:x,t0:0,spec:v.spec,head:v.head,bench:v.bench,layers:v.layers,py:v.py||rt.py,testing:false,back:false});flush();pump();return}
+      set({s:'ready',up:true,times:x,t0:0,spec:v.spec,head:v.head,bench:v.bench,layers:v.layers,py:v.py||rt.py,testing:false,back:false});flush();pump();if(x.all&&!jobs.size)told('ready');return}
     try{v=await L.op('status',{stage:v.stage,final:1,hold:v.stage==='load'?45:v.stage==='gpu'?6:Math.max(16,pace(8))});miss=0}catch(e){if(e.kind!=='net'||!e.away&&++miss>6)throw e;await seen();if(!e.away)await sleep(3000)}
   }
 }
@@ -1855,7 +1894,7 @@ async function resume(){                     // 前に起動したままのGPU�
       const o=ls.get('open')||[];ls.set('open',[]);for(const x of o){const c=chats.find(y=>y.id===x.c);if(c&&c.msgs.length&&lastOf(c).role==='user'){ask(c,true);if(!cur){cur=c;draw();bottom(true)}}}
       if(cur&&o.length){paint();toast('返事を受け取る前にGPUが返却されました。起動すると、もう一度送ります')}return}
     rt={s:'starting',step:1,name:m.name,gpu:m.runtimeSpec?.accelerator,t:Date.now(),fake:false,label:'前回のモデル',back:true};paint();
-    let v;for(let i=0;;i++){try{v=await real.op('status',{hold:0});break}catch(e){if(!e.away||i>5)throw e;await seen()}}
+    let v;for(let i=0;;i++){try{v=await real.op('status',await withBell({hold:0}));break}catch(e){if(!e.away||i>5)throw e;await seen()}}
     if(my!==turn)return;
     if(!v.want){throw new Err('前回のGPUが残っていますが、モデルは動いていません','agent')}
     set({model:v.want.model,want:v.want,have:v.have,up:v.ver===VER,t:Date.now()-(v.age||0)*1000,label:nameOf(v.want)});
@@ -1864,6 +1903,41 @@ async function resume(){                     // 前に起動したままのGPU�
     await follow(real,v,my);if(my===turn&&rt.s==='ready'){reopen();flush()}
   }catch(e){if(my===turn&&rt.s!=='off')fail(e);else if(['none','auth','allow'].includes(e.kind))toast(e.message)}
 }
+
+/* ---- 終わったときの通知。はじめは切ってある。送るのは「終わった」という合図だけ ---- */
+const b64=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+let ringer=ls.get('bell');                    // {url,key,jwt,until}。署名の鍵は、この端末から取り出せない形でしまう
+const bellCan=()=>'serviceWorker'in navigator&&'PushManager'in window&&'Notification'in window;
+async function bellSign(){
+  if(!ringer)return null;
+  if((ringer.until||0)-Date.now()<13*3600000){
+    const k=await picRun('readonly',o=>o.get('bell-key'));if(!k)throw 0;
+    const until=Date.now()+23*3600000,enc=o=>b64(new TextEncoder().encode(JSON.stringify(o))),t=enc({typ:'JWT',alg:'ES256'})+'.'+enc({aud:new URL(ringer.url).origin,exp:Math.floor(until/1000),sub:here});
+    ringer={...ringer,jwt:t+'.'+b64(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},k,new TextEncoder().encode(t))),until};ls.set('bell',ringer)}
+  return{url:ringer.url,jwt:ringer.jwt,key:ringer.key}}
+const withBell=async o=>{if(rt.fake||!ringer)return o;try{return{...o,bell:await bellSign()}}catch{jot('通知','署名できず');return o}};
+async function bellOn(){
+  if(!bellCan()){toast(navigator.standalone===false?'ホーム画面のアイコンから開いたときに使えます':'この端末やブラウザーでは通知を使えません');return}
+  if(await Notification.requestPermission()!=='granted'){toast('通知が許可されませんでした。iPhoneの「設定」の「通知」で変えられます');return}
+  const B=$('bell');B.disabled=true;
+  try{
+    const reg=await navigator.serviceWorker.register('sw.js');await navigator.serviceWorker.ready;
+    const was=await reg.pushManager.getSubscription();if(was)await was.unsubscribe();
+    const k=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify']),pub=await crypto.subtle.exportKey('raw',k.publicKey);
+    const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:new Uint8Array(pub)});
+    await picRun('readwrite',o=>o.put(k.privateKey,'bell-key'));ringer={url:sub.endpoint,key:b64(pub)};await bellSign();
+    if(rt.up&&!rt.fake)await line().op('idle',await withBell({idle:S.idle}),'ctl');jot('通知','入');toast('通知を入れました')
+  }catch(e){ringer=null;ls.set('bell',null);jot('通知','入れられず',e?.name,e?.message);toast('通知を入れられませんでした（'+(e?.name||'')+'）')}
+  B.disabled=false;bellPaint()}
+async function bellOff(){
+  ringer=null;ls.set('bell',null);bellPaint();toast('通知を切りました');
+  if(rt.up&&!rt.fake)line().op('idle',{idle:S.idle,bell:null},'ctl').catch(()=>{});
+  try{const r=await navigator.serviceWorker.getRegistration();(await r?.pushManager.getSubscription())?.unsubscribe()}catch{}}
+function bellPaint(){$('bell').textContent=ringer?'通知を切る':'終わったら通知する';$('belltest').hidden=!(ringer&&rt.up&&!rt.fake&&rt.s==='ready');
+  $('bellnote').textContent=ringer?'画面を閉じている間に、返事や起動が終わると知らせます。':'画面を閉じている間に、返事や起動が終わったら知らせます。Colabから通知の窓口（iPhoneならApple）へ送るのは「終わった」という合図だけで、会話の中身は送りません。'}
+const bellState=k=>{if(ringer)picRun('readwrite',o=>o.put(k,'bell-state')).catch(()=>{})};
+const told=id=>{if(ringer&&!rt.fake&&!document.hidden)real.op('seen',{id},'ctl').catch(()=>{})};         // 画面で見たので、通知は要らない
+document.addEventListener('visibilitychange',()=>{if(document.hidden)bellState(jobs.size||asks().length?'reply':rt.s==='starting'?'boot':'reply')});
 
 /* ---- 会話 ---- */
 const chat=()=>{if(!cur){cur={id:uid(),title:'',at:Date.now(),msgs:[],demo:!live()};chats.unshift(cur)}return cur};
@@ -1876,7 +1950,7 @@ function send(text){
   if(rt.up)answer(c);else{ask(c,true);paint();if(rt.s==='off')toast('モデルを起動すると送ります')}
 }
 const flush=()=>{for(const c of [...chats])if(c.msgs.length&&lastOf(c).role==='user'&&!jobs.has(c.id)&&(c===cur||c.demo||asks().includes(c.id)))answer(c)};
-function job(c,g){const m={role:'assistant',content:''};Object.assign(g,{c,m,all:'',from:0,shown:0,done:false,think:0,act:'',due:Date.now()+3000});c.msgs.push(m);jobs.set(c.id,g);keep();draw();paint();type(g)}
+function job(c,g){const m={role:'assistant',content:''};Object.assign(g,{c,m,all:'',from:0,shown:0,done:false,think:0,act:'',due:Date.now()+3000});c.msgs.push(m);jobs.set(c.id,g);keep();bellState('reply');draw();paint();type(g)}
 async function answer(c){
   if(jobs.has(c.id)||!rt.up)return;
   if(!rt.fake&&left()<6&&Date.now()-(ls.get('bounce')||0)>120000){ask(c,true);saveC(c).then(()=>signin(true));return}   // 返事の途中で切れないように
@@ -1922,7 +1996,8 @@ function take(v,G){
     g.wait=g.act||(g.think?'考えています':g.web?'検索しています':'読んでいます');
     if(x.done&&!g.nopic&&g.L===real&&(g.npic||0)>(m.pics?.length||0))continue;             // 残りの画像を、次の問い合わせで受け取る
     if(x.done){const w=[...(x.cut?['古いやりとりは外して送りました']:[]),...(x.warn||[]),...(g.web&&!x.used&&!x.err&&!x.ran&&L!==fake?['検索せずに答えました']:[]),...(g.nopic?['画像を受け取れませんでした']:[])];
-      if(w.length)m.note=w.join('\n');if(x.src?.length)m.src=x.src;if(x.sp)m.sp=x.sp;if(x.how)jot('返事',x.n+'トークン',x.tps+'tok/s',x.how);if(x.err)m.err=x.err;g.done=true;keep()}}
+      if(w.length)m.note=w.join('\n');if(x.src?.length)m.src=x.src;if(x.sp)m.sp=x.sp;if(x.how)jot('返事',x.n+'トークン',x.tps+'tok/s',x.how);if(x.err)m.err=x.err;g.done=true;keep();if(!g.jump)told(g.id)}
+    else if(x.runs?.at(-1)?.state==='ask'&&!g.jump)told(g.id)}
 }
 function reopen(){                            // 画面が閉じている間も進んでいた返事を、続きから受け取る
   for(const o of ls.get('open')||[]){const c=chats.find(x=>x.id===o.c);if(!c||jobs.has(c.id)||!c.msgs.length||lastOf(c).role!=='user')continue;
@@ -2125,7 +2200,7 @@ $('start').onclick=()=>{if(rt.kind==='auth'&&rt.held){signin(false);return}if(rt
 $('menu').onclick=()=>{names();sheet('side')};$('chip').onclick=()=>{facts();sheet('info')};
 $('new').onclick=$('new2').onclick=()=>{cur=null;draw();paint();close()};
 $('veil').onclick=$('closeinfo').onclick=$('closeset').onclick=close;
-$('openset').onclick=()=>{$('sys').value=S.sys;$('spec').value=S.nospec?'0':'';$('py').value=S.py;$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
+$('openset').onclick=()=>{$('sys').value=S.sys;$('spec').value=S.nospec?'0':'';$('py').value=S.py;bellPaint();$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
 $('sys').onchange=e=>{S.sys=e.target.value;saveS()};
 $('idle').onchange=e=>{S.idle=+e.target.value;saveS();if(rt.s==='ready')line().op('idle',{idle:S.idle},'ctl').catch(()=>{})};
 async function mode(v){
@@ -2146,6 +2221,8 @@ $('signout').onclick=()=>{if(rt.held||!['off','error'].includes(rt.s)&&!rt.fake)
 $('mode').onchange=e=>mode(e.target.value);$('connect').onclick=()=>{if(rt.s==='error'&&!rt.held)rt={s:'off'};mode('colab')};
 $('think').onclick=()=>{S.think=!S.think;saveS();paint()};
 $('py').onchange=e=>{S.py=e.target.value;saveS()};
+$('bell').onclick=()=>ringer?bellOff():bellOn();
+$('belltest').onclick=async()=>{bellState('test');try{const v=await real.op('chime',await withBell({}),'ctl');toast(v.ok?'8秒後に送ります。いまアプリを閉じてみてください':'送れませんでした')}catch(e){toast(explain(e).message)}};
 $('spec').onchange=e=>{S.nospec=e.target.value==='0';saveS();if(rt.s==='ready'&&!rt.fake&&rt.head){if(jobs.size)toast('次の起動から変わります');else tune([S.nospec?0:S.spec[shelfOf(rt.want)]||2])}};
 $('speed').onclick=()=>{if(jobs.size){toast('返事が終わってから押してください');return}toast('短い文章を3回書かせて測ります');tune([2,3,0])};
 $('size').onchange=e=>{S.light=!!e.target.value;saveS();paint()};
