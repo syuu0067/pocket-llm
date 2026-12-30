@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-4sNM8f8EoIVycdB9sBU4UaxIs4x9m8FJP7zoyZVjqAw='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-KG4mUheJN85qEBnhBTaN3PY1AWdy2wnpcbBB/VrhpKU='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -46,7 +46,7 @@ h1{font-size:26px;line-height:1.3;margin:8px 0 14px;font-weight:700;text-wrap:ba
 .models label:has(:checked){background:var(--soft)}
 .models input{appearance:none;width:22px;height:22px;border:2px solid var(--dim);border-radius:50%;margin:0;grid-row:span 2}
 .models input:checked{border:7px solid var(--red)}
-.models b{font-weight:600}.models em{font-style:normal;font-size:14px;color:var(--dim);grid-column:2}
+.models b{font-weight:600;min-width:0;overflow-wrap:anywhere}.models em{font-style:normal;font-size:14px;color:var(--dim);grid-column:2}
 .models small{font-size:14px;font-variant-numeric:tabular-nums}
 .row{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:14px}
 .row>span{font-size:15px}
@@ -221,8 +221,10 @@ QWEN, FREE, FLASH = ("unsloth/Qwen3.8-27B-GGUF", "huihui-ai/Huihui-Qwen3.8-27B-a
 Q4 = {"q4": ("unsloth/Qwen4-35B-A3B-GGUF", "UD-IQ2_XXS", "UD-IQ4_XS", "UD-Q4_K_XL"), "q4free": ("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-IQ2_XXS", "AD-IQ3_S", "AD-Q4_K_M"),
       "q4s": ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "IQ2_S", "IQ3_XXS", "IQ3_S")}      # 置き場所と、16GB、24GB、それより大きいGPU向けの圧縮
 FS = {"fs": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "fsfree": "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF"}      # Strataだけで動かす、大きいFlash-Next。圧縮はIQ2_XS（約68GB、機械のメモリは48GBほど要る）
+Q4X = ("unsloth/Qwen4-35B-A3B-GGUF", "UD-Q4_K_XL", "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c")      # 圧縮の弱いQwen4。Strataは決まった版のファイルだけを受け取るので、版も決める
+BIG = {*FS, "q4x"}                                    # メモリの多い機械で、Strataだけで動かすもの。だめでも、だまって別の形にはしない
 STRATA = "v0.2.44"     # Strataの版。Qwen4をT4で動かした記録がある版に決めておく（次の版からは、Qwen4を読み込めないという報告がある）
-by_strata = lambda w: w["model"] in FS or w["model"] == "q4s" and not w.get("safe")
+by_strata = lambda w: w["model"] in BIG or w["model"] == "q4s" and not w.get("safe")
 ram_gb = lambda: os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
 build = lambda w: STRATA if by_strata(w) else NEW if w["model"] in Q4 else BUILD
 
@@ -253,6 +255,9 @@ def pick(w, gb):
     if w["model"] in FS:
         if ram_gb() < 46: raise Oops(f"この機械のメモリは{ram_gb():.0f}GBで、Flash-Nextには足りません（48GBほど要ります）。取り寄せる前に止めました")
         return FS[w["model"]], "IQ2_XS", 32768, []
+    if w["model"] == "q4x":
+        if ram_gb() < 28: raise Oops(f"この機械のメモリは{ram_gb():.0f}GBで、高精度のQwen4には足りません（GPUに入らない約15GBをメモリに置くので、32GBほど要ります）。取り寄せる前に止めました")
+        return Q4X[0], Q4X[1], 65536, []
     if w["model"] in Q4:
         r = Q4[w["model"]]; return r[0], r[3 if gb >= 35 else 2 if gb >= 20 else 1], 65536, []
     if w["model"] == "flash":
@@ -264,12 +269,13 @@ def pick(w, gb):
     q, c = ("Q8_0", 65536) if gb >= 35 else ("UD-Q4_K_XL", 32768) if gb >= 20 else ("UD-IQ3_XXS", 8192)
     return (FREE if w["model"] == "free" else QWEN), q, c, []
 
+def pin(repo, q): return {"revision": Q4X[2]} if (repo, q) == Q4X[:2] and want and want.get("model") == "q4x" else {}
 def files(repo, q, head=False):
     from huggingface_hub import HfApi
     hit = re.compile(r"(^|[-_./])" + re.escape(q) + r"(?=[-./])", re.I)
     skip = re.compile(r"(^|/)(mmproj|mtp|engram|imatrix|patch)|[-_.]mtp(?=[-.])", re.I)
     try:
-        sib = HfApi().model_info(repo, files_metadata=True).siblings
+        sib = HfApi().model_info(repo, files_metadata=True, **pin(repo, q)).siblings
     except Exception as e:
         raise Oops(f"モデルの置き場所を開けません（{type(e).__name__}: {str(e)[:120]}）")
     got = [(s.rfilename, s.size or 0) for s in sib
@@ -449,10 +455,10 @@ def launch_strata(exe, gguf, ctx, w):
     if llm and llm.poll() is None: llm.terminate(); llm.wait()
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
     key = secrets.token_hex(16); url = f"http://127.0.0.1:{port}"; HEAD["Authorization"] = "Bearer " + key
-    ram, big = ram_gb(), w["model"] in FS
-    q = re.search(r"GSQ-RCO-(\w+?)-0000", gguf).group(1)
+    ram, big = ram_gb(), w["model"] in BIG
+    q = Q4X[1] if w["model"] == "q4x" else re.search(r"GSQ-RCO-(\w+?)-0000", gguf).group(1)
     cmd = [exe, "launch", "--model-path", os.path.dirname(gguf), *([] if big else ["--custom-label", "pocket"]), "--data-dir", SHOME + "/data" + ("-" + w["model"] if big else ""), "--context", str(ctx), "--kv", "int8", "--parallel", "1", "--mtp", "auto", "--vision", "off", "--tune", "skip",
-           "--access", "local", "--port", str(port), "--api-key-env", "STRATA_API_KEY", "--no-tui", "--yes", "--restart", "--output", "json", *(["--family", "qwen", "--model", q] if big else ["--family", "qwen4-35b-a3b", "--model", "GSQ-RCO-" + q, *(["--set", "STRATA_SPEC_COST=1"] if q != "IQ3_XXS" else [])])]
+           "--access", "local", "--port", str(port), "--api-key-env", "STRATA_API_KEY", "--no-tui", "--yes", "--restart", "--output", "json", *(["--family", "qwen4-35b-a3b" if w["model"] == "q4x" else "qwen", "--model", q] if big else ["--family", "qwen4-35b-a3b", "--model", "GSQ-RCO-" + q, *(["--set", "STRATA_SPEC_COST=1"] if q != "IQ3_XXS" else [])])]
     if ram < 32: cmd += ["--set", f"STRATA_RAM_KEEP_GIB={min(8, max(5, -int(-ram * .2 // 1)))}", "--set", "ple-io=mmap", "--set", "mmap-experts=on"]      # 記憶の少ない機械で動いた記録がある指定
     log = ROOT + "/llm.log"; os.makedirs(cmd[cmd.index("--data-dir") + 1], exist_ok=True)
     run = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(log, "w"), stderr=subprocess.STDOUT, env=strata_env(STRATA_API_KEY=key), start_new_session=True)
@@ -500,7 +506,7 @@ def clear(room, keep):
             os.remove(f)
     if old: shelf()
 
-def fetch(repo, fs, last=False, more=3e9):
+def fetch(repo, fs, last=False, more=3e9, **rev):
     from huggingface_hub import hf_hub_download
     d = f"{ROOT}/models/" + repo.replace("/", "__")
     os.makedirs(d, exist_ok=True)
@@ -525,7 +531,7 @@ def fetch(repo, fs, last=False, more=3e9):
     threading.Thread(target=watch, daemon=True).start()
     try:
         for f, n in (need[::-1] if last else need):    # 大きい表が別のファイルのときは、すぐGPUへ載せる1つめを最後に取り寄せる
-            hf_hub_download(repo, f, local_dir=d)
+            hf_hub_download(repo, f, local_dir=d, **rev)
     except Exception as e:
         raise Oops(f"モデルを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）")
     finally:
@@ -559,7 +565,7 @@ def start(exe, gguf, ctx, extra, w):
             box.update(exe=exe, gguf=gguf, ctx=ctx, extra=extra, w=w); say(eng="Strata " + STRATA[1:], engwhy=""); launch_strata(exe, gguf, ctx, w)
             st.update(spec=0, plan=0, layers="", head=False); hits.update(n=0, ok=0); return
         except Oops as e:
-            if w["model"] in FS: raise
+            if w["model"] in BIG: raise
             w["safe"] = 1; print(str(e)[-300:], flush=True)
     if w["model"] == "q4s": exe = engine(NEW); st["engwhy"] = "Strataでは動かせなかったため"
     HEAD.pop("Authorization", None); st["eng"] = "llama.cpp " + build(w)
@@ -625,7 +631,7 @@ def setup(w):
         fs = files(repo, q, w["model"] in ("qwen", "free") and w.get("spec", 2))
         times = st["times"]; times["look"] = round(time.time() - t0, 1); st["env"] = tools_here()
         say(stage="download", total=sum(n for _, n in fs))
-        gguf = fetch(repo, fs, w["model"] in Q4 or w["model"] in FS, 8e9 if w["model"] in FS else 18e9 if by_strata(w) else 3e9); gguf = joined(repo, fs) if w["model"] in FS or w["model"] == "q4s" else gguf; t1 = time.time()
+        gguf = fetch(repo, fs, w["model"] in Q4 or w["model"] in BIG, 8e9 if w["model"] in FS else 30e9 if w["model"] == "q4x" else 18e9 if by_strata(w) else 3e9, **pin(repo, q)); gguf = joined(repo, fs) if w["model"] in BIG or w["model"] == "q4s" else gguf; t1 = time.time()
         shelf({label(w): [[f"{ROOT}/models/{repo.replace('/', '__')}/{f}", n] for f, n in fs]})
         t.join(); times.update(engine=box["sec"], extra=round(time.time() - t1, 1)); t1 = time.time()
         if "err" in box: raise Oops(box["err"])
@@ -646,7 +652,7 @@ def setup(w):
             on = st.get("layers", "").split("/")
             if 0 < tps < 4: st["slow"] = f"このGPUでは、毎秒{tps:.1f}トークンしか出ません" + ("。モデルの一部がGPUに入りきっていません" if len(on) == 2 and on[0] != on[1] else "")
         except (OSError, ValueError) as e: print("warm", type(e).__name__, e, flush=True)
-        if llm.poll() is not None: raise Oops("モデルが、試しの返事の途中で止まりました" if w["model"] in FS else "モデルが止まりました")
+        if llm.poll() is not None: raise Oops("モデルが、試しの返事の途中で止まりました" if w["model"] in BIG else "モデルが止まりました")
         try: caps = json.loads(urllib.request.urlopen(url + "/props", timeout=10).read()).get("chat_template_caps") or {}
         except (OSError, ValueError): caps = {}
         times.update(total=round(time.time() - t0, 1)); print("times", json.dumps(times), st["env"], flush=True)
@@ -2323,7 +2329,7 @@ def adopt(mins):
     mine = lambda x, end: x.startswith(ROOT + "/") and x.endswith(end)
     model = [(p, a) for p, a in run.items() if any(mine(x, "/llama-server") for x in a[:2]) and "--port" in a]
     olds = [p for p, a in run.items() if p != os.getpid() and any(mine(x, ".py") and "/agent" in x for x in a[1:2])]
-    if (was["want"]["model"] == "q4s" or was["want"]["model"] in FS) and not model and olds:
+    if (was["want"]["model"] == "q4s" or was["want"]["model"] in BIG) and not model and olds:
         k = json.load(open(SHOME + "/now.json")); s = Strata(k["port"], k["key"])
         if not s.well(): sys.exit("モデルが返事をしません")
         for p in olds: os.kill(p, signal.SIGKILL)
@@ -2377,7 +2383,8 @@ const PREFIX='phone-',MCP='https://colaboratory.googleapis.com/mcp',AUTH='https:
 const MODELS=[
   {id:'q4',name:'Qwen4 35B-A3B',sub:'T4でも速い。はじめはこちら',gpus:['T4','L4']},
   {id:'q4free',name:'無検閲 Qwen4 35B-A3B',sub:'T4でも速い。断る反応を弱めた改造版',gpus:['T4','L4']},
-  {id:'q4s',name:'Qwen4 35B-A3B（Strata）',sub:'別のエンジンで動かす。お試し',gpus:['T4','L4']},
+  {id:'q4s',name:'Qwen4 35B-A3B（Strata）',sub:'2ビット台。別のエンジンで動かす。お試し',gpus:['T4','L4']},
+  {id:'q4x',name:'Qwen4 35B-A3B 高精度（Strata）',sub:'4ビットで元のモデルに近い。お試し',gpus:['T4H']},
   {id:'fs',name:'Flash-Next（Strata）',sub:'大きいモデル。準備は長め。お試し',gpus:['T4H']},
   {id:'fsfree',name:'無検閲 Flash-Next（Strata）',sub:'断る反応を弱めた改造版。お試し',gpus:['T4H']},
   {id:'qwen',name:'Qwen3.8 27B',sub:'L4で動かすとき向け',gpus:['L4','T4']},
@@ -2385,7 +2392,7 @@ const MODELS=[
   {id:'flash',name:'Flash-Next（A100）',sub:'84GB。大きいGPUで動かす。準備は長め',gpus:['A100','G4']},
   {id:'custom',name:'ほかのモデル',sub:'Hugging FaceのGGUFを自分で指定',gpus:['L4','T4']}];
 const GPUS={T4:{gb:16,u:1.2,t:'約1.2'},T4H:{gb:16,u:1.9,t:'約1.9',acc:'T4',n:'T4大メモリ'},L4:{gb:24,u:1.9,t:'約1.9'},A100:{gb:80,u:10,t:'約7〜13'},G4:{gb:96,u:8.9,t:'約9'}};
-const gn=g=>GPUS[g]?.n||g||'',big=id=>id==='fs'||id==='fsfree',kindOf=x=>x?.accelerator==='T4'&&x.shape==='SHAPE_HIGHMEM'?'T4H':x?.accelerator;      // T4には、メモリの多い機械もある。ユニットの減り方が違うので、別のGPUとして扱う
+const gn=g=>GPUS[g]?.n||g||'',big=id=>['fs','fsfree','q4x'].includes(id),kindOf=x=>x?.accelerator==='T4'&&x.shape==='SHAPE_HIGHMEM'?'T4H':x?.accelerator;      // T4には、メモリの多い機械もある。ユニットの減り方が違うので、別のGPUとして扱う
 const model=id=>MODELS.find(m=>m.id===id)||MODELS[0];
 
 /* ---- 覚えておくもの ---- */
@@ -2441,7 +2448,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-31c',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-31d',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -2573,7 +2580,7 @@ const fake={t0:0,gens:{},want:null,
     if(t==='list_runtime_specs')return{runtimeSpecs:Object.keys(GPUS).map(a=>({key:{variant:'VARIANT_GPU',accelerator:GPUS[a].acc||a,shape:a==='T4'?'SHAPE_STANDARD':'SHAPE_HIGHMEM'},eligible:true}))};
     if(t==='create_runtime')return{name:'runtimes/'+PREFIX+'mihon'};
     if(t==='list_runtimes')return{runtimes:[]};return{}},
-  stat(){const s=(Date.now()-this.t0)/1000,gb=this.want.model==='flash'?83.6:big(this.want.model)?68:rt.gpu==='T4'?10.9:17.7,
+  stat(){const s=(Date.now()-this.t0)/1000,gb=this.want.model==='flash'?83.6:this.want.model==='q4x'?36.2:big(this.want.model)?68:rt.gpu==='T4'?10.9:17.7,
     d=gb/(this.want.model==='flash'||big(this.want.model)?12:7);return s<1?{stage:'gpu'}:s-1<d?{stage:'download',done:(s-1)/d*gb*1e9,total:gb*1e9}:s-1-d<3?{stage:'load',done:1,total:1}:{stage:'ready'}},
   async begin(b){this.want=b.want;this.t0=Date.now();await sleep(400);return this.stat()},
   async op(op,b){
@@ -2652,7 +2659,7 @@ async function boot(b){                      // b は、前に始めて途中で
         if(!ok()){drop(L,r?.name||'runtimes/'+x.id);return}
         set({name:r.name||rt.name,t:Date.now(),step:1,borrow:(Date.now()-t0)/1000});if(!rt.fake)ls.set('mine',rt.name);last=null;break}
       catch(e){last=e;if(!rt.fake&&e.kind==='full')ls.set('refused',[...refused(),{g:x.g,t:Date.now()}]);if(e.kind==='stopped')ls.set('refused',Array(4).fill({g:x.g,t:Date.now()}));if(e.kind!=='full'&&e.kind!=='stopped')drop(L,'runtimes/'+x.id);if(e.kind!=='full'||!ok())break}}
-    if(last){ls.set('boot',null);if(b&&last.kind==='full'&&ok())return boot();if(last.kind==='full'){const n=list.map(x=>gn(x.g)).join('と');last=new Err(n+'を借りられませんでした。'+(foreign.length?'ほかに'+foreign.map(x=>x.runtimeSpec?.accelerator&&x.runtimeSpec.accelerator!=='NONE'?x.runtimeSpec.accelerator:'CPU').join('、')+'のセッションが動いていて、同時に使える数を超えた可能性があります。Colabの「セッションの管理」で終わらせてください':'空きがないか、ユニットなどの使える量に届いたかです。Googleは、どちらかを教えてくれません')+(big(S.model)?'。Qwen4なら、ふつうのT4で動きます':n.includes('T4')?'':'。設定でT4を選ぶと、借りられることがあります'),'full')}throw last}
+    if(last){ls.set('boot',null);if(b&&last.kind==='full'&&ok())return boot();if(last.kind==='full'){const n=list.map(x=>gn(x.g)).join('と');last=new Err(n+'を借りられませんでした。'+(foreign.length?'ほかに'+foreign.map(x=>x.runtimeSpec?.accelerator&&x.runtimeSpec.accelerator!=='NONE'?x.runtimeSpec.accelerator:'CPU').join('、')+'のセッションが動いていて、同時に使える数を超えた可能性があります。Colabの「セッションの管理」で終わらせてください':'空きがないか、ユニットなどの使える量に届いたかです。Googleは、どちらかを教えてくれません')+(big(S.model)?'。ふつうのQwen4なら、ふつうのT4で動きます':n.includes('T4')?'':'。設定でT4を選ぶと、借りられることがあります'),'full')}throw last}
     let v;for(let i=0;;i++){try{v=await L.begin(await withBell({want,idle:S.idle}));break}catch(e){          // 借りた直後は、まだつながらないことがある
       if(!ok())return;if(e.away){await seen();i--;continue}if(i>4||!['gone','net','slow'].includes(e.kind))throw e;await sleep(4000+3000*i)}}
     set({reach:(Date.now()-rt.t)/1000,up:true});ls.set('boot',null);flush();
@@ -2987,7 +2994,7 @@ function paint(){
   $('home').hidden=!(empty&&(s==='off'||s==='error'));$('boot').hidden=!(empty&&s==='starting');$('ideas').hidden=!(empty&&s==='ready');
   /* モデル選び */
   document.querySelectorAll('#models input').forEach(i=>i.checked=i.value===S.model);
-  $('custom').hidden=S.model!=='custom';const two=['qwen','free'].includes(S.model);$('sizerow').hidden=!two;$('size').value=S.light?'1':'';const q4=S.model.startsWith('q4'),slowT=two&&(S.gpu==='T4'||refused().some(x=>x.g==='L4'));$('swift').hidden=!slowT;$('sizenote').hidden=!(two&&S.light||q4||slowT||big(S.model));$('sizenote').textContent=big(S.model)?'メモリの多いT4を借ります。ユニットは約1.9/時で、ふつうのT4（約1.2/時）より速く減ります。取り寄せるのは約68GBです。ディスクかメモリが足りなければ、取り寄せる前に止めて知らせます。':S.model==='q4s'?'エンジンをllama.cppからStrataに替えて、同じQwen4を動かします。約35GBを取り寄せ、初回は組み直しに数分かかります。Strataで動かないときは、同じGPUのままllama.cppに切り替えます。':q4?'T4では約23GBを取り寄せます。その半分ほどはディスクに置いたまま読むので、16GBのGPUに収まります。強く圧縮しているので、細かい間違いは増えることがあります。':slowT?'このモデルは、T4では毎秒7トークンほどという報告です。Qwen4 35B-A3Bなら、毎秒43トークンという測定があります。':'約13GBの圧縮を使い、取り寄せる量を4GBほど減らします。答えの正確さは少し落ちます。T4では、どちらでも約11GBのいちばん小さいものを使います。';gpuPaint();
+  $('custom').hidden=S.model!=='custom';const two=['qwen','free'].includes(S.model);$('sizerow').hidden=!two;$('size').value=S.light?'1':'';const q4=S.model.startsWith('q4')&&!big(S.model),slowT=two&&(S.gpu==='T4'||refused().some(x=>x.g==='L4'));$('swift').hidden=!slowT;$('sizenote').hidden=!(two&&S.light||q4||slowT||big(S.model));$('sizenote').textContent=S.model==='q4x'?'メモリの多いT4を借ります。ユニットは約1.9/時で、ふつうのT4（約1.2/時）より速く減ります。約36GBを取り寄せ、GPUに入らない分はメモリに置きます。ディスクは全部で約66GB使います。ディスクかメモリが足りなければ、取り寄せる前に止めて知らせます。':big(S.model)?'メモリの多いT4を借ります。ユニットは約1.9/時で、ふつうのT4（約1.2/時）より速く減ります。取り寄せるのは約68GBです。ディスクかメモリが足りなければ、取り寄せる前に止めて知らせます。':S.model==='q4s'?'エンジンをllama.cppからStrataに替えて、同じQwen4を動かします。約35GBを取り寄せ、初回は組み直しに数分かかります。Strataで動かないときは、同じGPUのままllama.cppに切り替えます。':q4?'T4では約23GBを取り寄せます。その半分ほどはディスクに置いたまま読むので、16GBのGPUに収まります。強く圧縮しているので、細かい間違いは増えることがあります。':slowT?'このモデルは、T4では毎秒7トークンほどという報告です。Qwen4 35B-A3Bなら、毎秒43トークンという測定があります。':'約13GBの圧縮を使い、取り寄せる量を4GBほど減らします。答えの正確さは少し落ちます。T4では、どちらでも約11GBのいちばん小さいものを使います。';gpuPaint();
   $('took').textContent=spent(rt.times);
   $('start').textContent=s==='error'?'もう一度起動する':'起動する';
   /* 準備の進み具合 */
@@ -2998,11 +3005,11 @@ function paint(){
     const ol=$('steps');if(ol.children.length!==4){ol.textContent='';T.forEach((_,i)=>{const li=el('li');li.append(el('span'),el('small'));if(i===2){const b=el('div','bar');b.append(el('i'));li.append(b)}ol.append(li)})}
     [...ol.children].forEach((li,i)=>{li.className=i<n?'did':i===n?'now':'';li.children[0].textContent=T[i][0];li.children[1].textContent=T[i][1]});
     const b=ol.children[2].children[2];b.hidden=n<2;b.firstChild.style.width=(n>2?100:p*100)+'%';
-    $('bootnote').textContent=rt.testing?'先読みの深さを変えて読み込み直しながら、速さを測っています。':n===2&&rest>0&&!rt.fake?'取り寄せは'+mins(rest)+'です。ここからはアプリを閉じても進みます。'+(ringer?'終わったら通知します。':'先に下へ書いておけば、準備ができしだい送ります。'):n===3&&!rt.warming&&(rt.want?.model==='q4s'||big(rt.want?.model))&&!rt.fake?'Strataが、このモデルを読み込んでいます。'+(big(rt.want.model)?'約40GBを読むので、しばらくかかります。':'初回は数分かかります。')+'アプリは閉じても大丈夫です。':rt.warming?'モデルに一度答えさせて、速さを測っています。T4では、はじめの1回だけ部品の組み立てに何分もかかります。アプリは閉じても大丈夫です。':rt.up?'ここからはアプリを閉じても、準備が進みます。'+(ringer?'終わったら通知します。':'先に下へ書いておけば、準備ができしだい送ります。'):'GPUを借り終わるまでは、このまま開いておいてください。';
+    $('bootnote').textContent=rt.testing?'先読みの深さを変えて読み込み直しながら、速さを測っています。':n===2&&rest>0&&!rt.fake?'取り寄せは'+mins(rest)+'です。ここからはアプリを閉じても進みます。'+(ringer?'終わったら通知します。':'先に下へ書いておけば、準備ができしだい送ります。'):n===3&&!rt.warming&&(rt.want?.model==='q4s'||big(rt.want?.model))&&!rt.fake?'Strataが、このモデルを読み込んでいます。'+(rt.want.model==='q4x'?'エンジン用に組み直すので、初回は何分もかかります。':big(rt.want.model)?'約40GBを読むので、しばらくかかります。':'初回は数分かかります。')+'アプリは閉じても大丈夫です。':rt.warming?'モデルに一度答えさせて、速さを測っています。T4では、はじめの1回だけ部品の組み立てに何分もかかります。アプリは閉じても大丈夫です。':rt.up?'ここからはアプリを閉じても、準備が進みます。'+(ringer?'終わったら通知します。':'先に下へ書いておけば、準備ができしだい送ります。'):'GPUを借り終わるまでは、このまま開いておいてください。';
   }
   /* 下の帯 */
   const st=$('strip'),tx=$('striptext'),b=$('stripgo');let show=true;b.hidden=false;$('striplog').hidden=s!=='error'||rt.fake||rt.kind==='auth';
-  if(s==='error'){tx.textContent=rt.err;b.textContent=rt.kind==='auth'?'サインイン':stay()&&big(rt.want?.model)?'Qwen4に替える':rt.held?'GPUを返す':'もう一度';b.onclick=rt.kind==='auth'?()=>signin(false):stay()&&big(rt.want?.model)?()=>swap(plain()):rt.held?bye:boot;show=true}
+  if(s==='error'){tx.textContent=rt.err;b.textContent=rt.kind==='auth'?'サインイン':stay()&&big(rt.want?.model)?(rt.want.model==='q4x'?'ふつうのQwen4に替える':'Qwen4に替える'):rt.held?'GPUを返す':'もう一度';b.onclick=rt.kind==='auth'?()=>signin(false):stay()&&big(rt.want?.model)?()=>swap(plain()):rt.held?bye:boot;show=true}
   else if(!empty&&s==='off'){tx.textContent=(S.model==='custom'?'自分で指定したモデル':model(S.model).name)+'は止まっています';b.textContent='起動する';b.onclick=boot}
   else if(!empty&&s==='starting'){const p=rt.step===2&&rt.total?'　'+Math.floor((rt.done||0)/rt.total*100)+'%':'';tx.textContent='準備しています'+p;b.textContent='やめる';b.onclick=bye}
   else show=false;
@@ -3107,7 +3114,7 @@ $('switch').onclick=change;$('check').onclick=check;document.addEventListener('v
 
 /* ---- つなぐ ---- */
 MODELS.forEach(m=>{const l=el('label'),i=el('input');i.type='radio';i.name='model';i.value=m.id;i.id='m-'+m.id;
-  const nm=el('b','',m.name);nm.style.whiteSpace='nowrap';const hd=el('span','hd');hd.append(nm);if(m.id!=='custom')hd.append(el('small','',gn(m.gpus[0])+'・'+GPUS[m.gpus[0]].t+'/時'));l.append(i,hd,el('em','',m.sub));$('models').append(l);
+  const nm=el('b','',m.name);const hd=el('span','hd');hd.append(nm);if(m.id!=='custom')hd.append(el('small','',gn(m.gpus[0])+'・'+GPUS[m.gpus[0]].t+'/時'));l.append(i,hd,el('em','',m.sub));$('models').append(l);
   i.onchange=()=>{S.model=m.id;saveS();paint()}});
 [['auto','おまかせ'],...Object.entries(GPUS).map(([k,v])=>[k,`${k}（${v.gb}GB）${v.t}ユニット/時`])].forEach(([v,t])=>{const o=el('option','',t);o.value=v;$('gpu').append(o);$('gpu2').append(o.cloneNode(true))});
 ['コードの例を見せて','今夜の献立を3つ考えて','東京の月ごとの平均気温を、だいたいの値でグラフにして'].forEach(t=>{const b=el('button','',t);b.onclick=()=>send(t);$('try').append(b)});
@@ -3115,7 +3122,7 @@ let calm=0;const unsure=()=>{clearTimeout(calm);delete $('regpu').dataset.sure;g
 $('gpu').onchange=$('gpu2').onchange=e=>{S.gpu=e.target.value;saveS();unsure();paint()};
 $('regpu').onclick=()=>{const b=$('regpu');if(b.dataset.sure!=='1'){b.dataset.sure='1';gpuPaint();clearTimeout(calm);calm=setTimeout(unsure,6000);return}unsure();regpu()};
 ['repo','quant'].forEach(k=>{$(k).value=S[k];$(k).onchange=e=>{S[k]=e.target.value.trim();saveS()}});
-$('start').onclick=()=>{if(rt.kind==='auth'&&rt.held){signin(false);return}if(stay()&&S.model!==rt.want?.model&&fits(rt.gpu,S.model)&&(S.model!=='custom'||S.repo&&S.quant)){swap(wantOf(S.model));return}if(rt.held){toast(stay()&&big(rt.want?.model)?'「Qwen4に替える」を押すか、別のモデルを選んでください。GPUを返すときは、上のモデル名を押します':'先に「GPUを返す」を押してください');return}boot()};$('cancel').onclick=bye;$('bye').onclick=bye;
+$('start').onclick=()=>{if(rt.kind==='auth'&&rt.held){signin(false);return}if(stay()&&S.model!==rt.want?.model&&fits(rt.gpu,S.model)&&(S.model!=='custom'||S.repo&&S.quant)){swap(wantOf(S.model));return}if(rt.held){toast(stay()&&big(rt.want?.model)?'下の「'+$('stripgo').textContent+'」を押すか、別のモデルを選んでください。GPUを返すときは、上のモデル名を押します':'先に「GPUを返す」を押してください');return}boot()};$('cancel').onclick=bye;$('bye').onclick=bye;
 $('menu').onclick=()=>{names();sheet('side')};$('chip').onclick=()=>{facts();sheet('info')};
 $('new').onclick=$('new2').onclick=()=>{cur=null;draw();paint();close()};
 $('veil').onclick=$('closeinfo').onclick=$('closeset').onclick=close;
