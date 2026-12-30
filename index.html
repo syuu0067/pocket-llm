@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-yK6J6OCBp2bJfBRJWiEFPFvALNQb0mGIbT4OiLNBCSo='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-YpkCNvcNfIA/C/Tu5BPsbqHlYz4H0X12X5ocQxFAEWo='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -164,6 +164,9 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
 <section class="sheet" id="set" hidden role="dialog" aria-label="設定">
   <h2>設定</h2>
   <label class="fl">モデルへの指示<textarea class="f" id="sys" rows="4" placeholder="例：くだけた口調で、短く答えて"></textarea></label>
+  <label class="fl">借りるGPU<select id="gpu2"></select></label>
+  <p class="note" id="gpunote" style="margin:-8px 0 14px"></p>
+  <button class="big sub" id="regpu" hidden style="margin:-4px 0 18px"></button>
   <label class="fl">さわらないとき、GPUを返すまで<select id="idle"><option value="5">5分</option><option value="10">10分</option><option value="15">15分</option><option value="30">30分</option><option value="60">60分</option></select></label>
   <label class="fl">つなぐ先<select id="mode"><option value="sample">見本</option><option value="colab">Google Colab</option></select></label>
   <label class="fl">Pythonの実行<select id="py"><option value="auto">おまかせ（あやしいときだけ聞く）</option><option value="ask">毎回きく</option><option value="">使わない</option></select></label>
@@ -1646,7 +1649,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30i',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30j',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -1801,17 +1804,42 @@ const order=()=>S.gpu==='auto'?model(S.model).gpus:[S.gpu];
 function specFor(g){
   const any=(specs||[]).some(x=>x.eligible===true),k=(specs||[]).filter(x=>x.key?.accelerator===g&&(any?x.eligible===true:x.eligible!==false)).map(x=>x.key);
   const p=g==='T4'?'SHAPE_STANDARD':'SHAPE_HIGHMEM';return k.find(x=>x.shape===p)||k[0]}
+const fits=(g,id)=>id!=='flash'||GPUS[g].gb>=75;                        // 足りないと分かっているのは、84GBのモデルだけ
+const running=()=>rt.s==='ready'&&rt.want?rt.want.model:S.model;
+let asked=0;
+async function lookGpus(){                    // いまのプランで借りられるGPUを、Googleに聞く
+  if(!live()||left()<=0||specs&&Date.now()-asked<300000)return;
+  try{const v=(await real.tool('list_runtime_specs',{})).runtimeSpecs;if(v?.length){specs=v;asked=Date.now();gpuPaint()}}catch{}}
+function gpuPaint(){
+  const id=running(),sure=$('regpu').dataset.sure==='1';
+  for(const k of ['gpu','gpu2']){const sel=$(k);[...sel.options].forEach(o=>{const g=o.value;let t,no='';
+      if(g==='auto')t='おまかせ（'+model(id).gpus[0]+'から）';
+      else{no=!fits(g,id)?'このモデルには小さい':live()&&specs&&!specFor(g)?'いまのプランでは選べません':'';t=`${g}（${GPUS[g].gb}GB）${GPUS[g].t}ユニット/時${no?'・'+no:''}`}
+      if(o.textContent!==t)o.textContent=t;const d=!!no&&S.gpu!==g;if(o.disabled!==d)o.disabled=d});
+    if(sel.value!==S.gpu)sel.value=S.gpu}
+  const on=rt.s==='ready',to=S.gpu==='auto'?model(id).gpus:[S.gpu],moves=on&&!to.includes(rt.gpu),can=moves&&fits(to[0],id)&&!(live()&&specs&&!specFor(to[0]));
+  $('gpunote').textContent=!on?rt.s==='starting'?'いまは'+(rt.gpu||'GPU')+'で準備しています。ここでの選択は、次の起動から使います。':'次の起動から使います。'
+    :!moves?'いま'+rt.gpu+'で動いています。':'いま'+rt.gpu+'で動いています。選んだGPUは、次の起動から使います。今すぐ替えるには、'+rt.gpu+'を返して借り直し、モデルも取り寄せ直します。空きがないと借りられません。会話は残ります。';
+  const b=$('regpu');b.hidden=!can;b.classList.toggle('sub',!sure);
+  b.textContent=sure?(jobs.size?'返事を途中で止めて、':'')+rt.gpu+'を返して替える':'今すぐ'+to[0]+'に替える'}
+async function regpu(){                       // 返して、選んだGPUで同じモデルを起動し直す
+  const w=rt.want;if(rt.s!=='ready')return;
+  if(w){S.model=w.model;if(w.model==='custom'){S.repo=w.repo;S.quant=w.quant;$('repo').value=w.repo;$('quant').value=w.quant}else if(['qwen','free'].includes(w.model))S.light=!!w.light;saveS()}
+  const wait=[...jobs.values()].map(g=>g.c);await bye();
+  for(const c of wait)if(c.msgs.length&&lastOf(c).role==='user')ask(c,true);          // まだ書きはじめていない質問は、新しいGPUに送る
+  if(rt.s==='off')boot()}
 async function boot(b){                      // b は、前に始めて途中で画面が閉じた起動の続き
   if(!b?.requestId)b=null;
   if(S.model==='custom'&&(!/^[\w.-]+\/[\w.-]+$/.test(S.repo)||!/^[\w.-]+$/.test(S.quant))){$('repo').focus();toast('置き場所と圧縮の種類を入れてください');return}
   if(live()&&!b&&left()<25){signin(left()>0||ls.get('signed'),'boot');return}         // 起動の途中で切れないように、先につなぎ直す
+  if(!b&&S.gpu!=='auto'&&!fits(S.gpu,S.model)){fail(new Err(model(S.model).name+'は、'+S.gpu+'には入りません。80GB以上のGPUか「おまかせ」を選んでください','full'));return}
   const my=++turn,want=b?b.want:wantOf(S.model),t0=b?b.t0:Date.now();
   rt={s:'starting',step:0,model:want.model,label:nameOf(want),t0,fake:!live(),t:Date.now(),want};paint();
   const L=line(),ok=()=>my===turn;
   try{
     let list;
     if(b)list=[b];else{
-      specs=(await L.tool('list_runtime_specs',{})).runtimeSpecs||[];if(!ok())return;
+      specs=(await L.tool('list_runtime_specs',{})).runtimeSpecs||[];asked=Date.now();if(!ok())return;
       list=order().filter(specFor).map(g=>({g,key:specFor(g),id:PREFIX+uid().slice(0,8),requestId:uid(),want,t0}));
       if(!list.length)throw new Err((S.gpu==='auto'?'このモデルに合うGPU（'+order().join('、')+'）':S.gpu)+'を、いまのプランでは選べません','full')}
     let last;
@@ -2112,7 +2140,7 @@ function paint(){
   $('home').hidden=!(empty&&(s==='off'||s==='error'));$('boot').hidden=!(empty&&s==='starting');$('ideas').hidden=!(empty&&s==='ready');
   /* モデル選び */
   document.querySelectorAll('#models input').forEach(i=>i.checked=i.value===S.model);
-  $('custom').hidden=S.model!=='custom';const two=['qwen','free'].includes(S.model);$('sizerow').hidden=!two;$('size').value=S.light?'1':'';$('sizenote').hidden=!(two&&S.light);$('sizenote').textContent='約13GBの圧縮を使い、取り寄せる量を4GBほど減らします。答えの正確さは少し落ちます。T4では、どちらでも約11GBのいちばん小さいものを使います。';$('gpu').value=S.gpu;
+  $('custom').hidden=S.model!=='custom';const two=['qwen','free'].includes(S.model);$('sizerow').hidden=!two;$('size').value=S.light?'1':'';$('sizenote').hidden=!(two&&S.light);$('sizenote').textContent='約13GBの圧縮を使い、取り寄せる量を4GBほど減らします。答えの正確さは少し落ちます。T4では、どちらでも約11GBのいちばん小さいものを使います。';gpuPaint();
   $('took').textContent=spent(rt.times);
   $('start').textContent=s==='error'?'もう一度起動する':'起動する';
   /* 準備の進み具合 */
@@ -2152,7 +2180,7 @@ function facts(){
     L.forEach(w=>{const b=el('button','big sub',nameOf(w)+(rt.have?.includes(shelfOf(w))?'・取り寄せずみ':''));b.onclick=()=>swap(w);sw.append(b)})}
   $('bye').hidden=!on||rt.s==='ending';
 }
-function sheet(id){close();$(id).hidden=$('veil').hidden=false;$(id).querySelector('button,select,textarea')?.focus({preventScroll:true})}
+function sheet(id){close();$(id).hidden=$('veil').hidden=false;$(id).scrollTop=0;$(id).querySelector('button,select,textarea')?.focus({preventScroll:true})}
 function close(){['side','info','set','google','logs','veil'].forEach(i=>$(i).hidden=true)}
 let tt;function toast(m){let t=$('toast');if(!t){t=el('div');t.id='toast';t.setAttribute('role','status');t.style.cssText='position:fixed;left:16px;right:16px;top:calc(66px + env(safe-area-inset-top,0px));pointer-events:none;margin:auto;width:fit-content;max-width:calc(100% - 32px);background:var(--ink);color:var(--bg);padding:11px 18px;border-radius:18px;font-size:14px;z-index:9';document.body.append(t)}t.textContent=m;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,4500)}
 function names(){
@@ -2192,15 +2220,17 @@ $('switch').onclick=change;document.addEventListener('visibilitychange',look);ad
 MODELS.forEach(m=>{const l=el('label'),i=el('input');i.type='radio';i.name='model';i.value=m.id;i.id='m-'+m.id;
   const nm=el('b','',m.name);nm.style.whiteSpace='nowrap';l.append(i,nm,el('small','',m.id==='custom'?'':m.gpus[0]+'・'+GPUS[m.gpus[0]].t+'/時'),el('em','',m.sub));$('models').append(l);
   i.onchange=()=>{S.model=m.id;saveS();paint()}});
-[['auto','おまかせ'],...Object.entries(GPUS).map(([k,v])=>[k,`${k}（${v.gb}GB）${v.t}ユニット/時`])].forEach(([v,t])=>{const o=el('option','',t);o.value=v;$('gpu').append(o)});
+[['auto','おまかせ'],...Object.entries(GPUS).map(([k,v])=>[k,`${k}（${v.gb}GB）${v.t}ユニット/時`])].forEach(([v,t])=>{const o=el('option','',t);o.value=v;$('gpu').append(o);$('gpu2').append(o.cloneNode(true))});
 ['コードの例を見せて','今夜の献立を3つ考えて','東京の月ごとの平均気温を、だいたいの値でグラフにして'].forEach(t=>{const b=el('button','',t);b.onclick=()=>send(t);$('try').append(b)});
-$('gpu').onchange=e=>{S.gpu=e.target.value;saveS()};
+let calm=0;const unsure=()=>{clearTimeout(calm);delete $('regpu').dataset.sure;gpuPaint()};
+$('gpu').onchange=$('gpu2').onchange=e=>{S.gpu=e.target.value;saveS();unsure()};
+$('regpu').onclick=()=>{const b=$('regpu');if(b.dataset.sure!=='1'){b.dataset.sure='1';gpuPaint();clearTimeout(calm);calm=setTimeout(unsure,6000);return}unsure();regpu()};
 ['repo','quant'].forEach(k=>{$(k).value=S[k];$(k).onchange=e=>{S[k]=e.target.value.trim();saveS()}});
 $('start').onclick=()=>{if(rt.kind==='auth'&&rt.held){signin(false);return}if(rt.held){toast('先に「GPUを返す」を押してください');return}boot()};$('cancel').onclick=bye;$('bye').onclick=bye;
 $('menu').onclick=()=>{names();sheet('side')};$('chip').onclick=()=>{facts();sheet('info')};
 $('new').onclick=$('new2').onclick=()=>{cur=null;draw();paint();close()};
 $('veil').onclick=$('closeinfo').onclick=$('closeset').onclick=close;
-$('openset').onclick=()=>{$('sys').value=S.sys;$('spec').value=S.nospec?'0':'';$('py').value=S.py;bellPaint();$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
+$('openset').onclick=()=>{$('sys').value=S.sys;$('spec').value=S.nospec?'0':'';$('py').value=S.py;bellPaint();unsure();lookGpus();$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
 $('sys').onchange=e=>{S.sys=e.target.value;saveS()};
 $('idle').onchange=e=>{S.idle=+e.target.value;saveS();if(rt.s==='ready')line().op('idle',{idle:S.idle},'ctl').catch(()=>{})};
 async function mode(v){
