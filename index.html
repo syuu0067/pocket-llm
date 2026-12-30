@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-IKr+3+yXwZehtCAPVrsn4zC8S2EQrKsv5KFWJfvFgkE='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-DEd+9SthF/QJv+D5nn3ZtMqWMZwdFUBz6dO6UGlhAp0='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -25,7 +25,7 @@ button,input,textarea,select{font:inherit;color:inherit}
 button{background:none;border:0;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 :focus-visible{outline:2px solid var(--red);outline-offset:2px}
 svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
-.kb body{position:fixed;left:0;top:0;width:100%;height:var(--vh);transform:translateY(var(--vt))}.kb footer{padding-bottom:8px}
+html{overscroll-behavior:none}.kb #app{height:var(--vh)}.kb footer{padding-bottom:8px}.kb .sheet{bottom:calc(100% - var(--vh))!important}.kb .sheet:not(#side){max-height:calc(var(--vh) - env(safe-area-inset-top,0px))!important}
 #app{height:100%;display:flex;flex-direction:column;max-width:780px;margin:auto}
 header{display:flex;align-items:center;gap:4px;padding:calc(6px + env(safe-area-inset-top,0px)) 8px 6px;border-bottom:1px solid var(--line)}
 .ic{width:44px;height:44px;display:grid;place-items:center;border-radius:50%;flex:none}
@@ -1629,11 +1629,16 @@ def stream(g, msgs, think, extra, choice):
                         g["first"] = g["first"] or time.time(); g["text"] += d["content"]; said += d["content"]
                     else: g["think"] += 1; mind += d["reasoning_content"]
                     cv.notify_all()
-    if not calls and g["tools"] and choice != "none":     # 呼び出しが文章のまま出てきたら、こちらで読み取る
+    if not calls and ("<function=" in said or "<tool_call>" in said):      # 呼び出しが文章のまま出てきたら、こちらで読み取る
         calls, cut = spelled(said)
-        if calls:
+        if calls and calls[0]["function"]["name"] in (g["tools"] if choice != "none" else []):
             with cv: g["text"] = g["text"][:len(g["text"]) - len(said) + cut]
             said = said[:cut]
+        else:                                         # 使えないときに書かれた呼び出しは、動かさずに外す
+            calls, clean = {}, scrub(said)
+            if clean != said:
+                with cv: g["text"] = g["text"][:len(g["text"]) - len(said)] + clean
+                g["leak"] = not clean.strip(); said = clean
     return list(calls.values()), mind, said
 
 def past(g, msgs):
@@ -1657,6 +1662,14 @@ def spelled(t):
         try: d, _ = json.JSONDecoder().raw_decode(t[i:].split("<tool_call>", 1)[1].strip()); name, a = d["name"], d.get("arguments") or {}
         except (ValueError, KeyError, IndexError, TypeError): return {}, 0
     return {0: {"id": "", "type": "function", "function": {"name": name, "arguments": json.dumps(a, ensure_ascii=False)}}}, i
+
+CALLS = None
+def scrub(t):
+    """文字のまま出てきた道具の呼び出しを、答えから外す"""
+    global CALLS
+    if not CALLS:
+        n = "|".join(TOOLS); CALLS = re.compile(r"\s*(?:<tool_call>\s*)?(?:<function=(?:" + n + r")>|\{\s*\"name\"\s*:\s*\"(?:" + n + r")\").*?(?:</function>\s*(?:</tool_call>)?|</tool_call>|\Z)", re.S)
+    return CALLS.sub("", t) if "<function=" in t or "<tool_call>" in t else t
 
 spare = lambda: want["model"] in Q4 and st["stage"] in ("ready", "tune") and not want.get("safe")      # まだ試していない控えの設定があるか
 def run(g, msgs, think, web, links, day, py):
@@ -1696,6 +1709,10 @@ def run(g, msgs, think, web, links, day, py):
                 raise Shut("検索できませんでした（" + g["why"] + "）。「検索」を切って書き直すと、モデルの知識だけで答えます")
             last = turn == 9 or spent >= g["ctx"] * .45
             calls, mind, said = stream(g, msgs, think, extra, "none" if last else "required" if (web or g["tried"]) and not g["hits"] and not g["runs"] else "auto")
+            if not calls and g.pop("leak", False) and not g["stop"]:      # 呼び出しだけで終わった。道具なしで、答えを書かせ直す
+                keep, g["tools"] = g["tools"], []; extra.append({"role": "user", "content": "道具はもう使えません。ここまでに分かったことだけで、答えを文章で書いてください。"})
+                stream(g, msgs, think, extra, "none")
+                if not keep: note(g, "ページや検索を使うには、「検索」をオンにするか、アドレスを貼ってください")
             if not calls or last: break
             for i, c in enumerate(calls): c["id"] = c["id"] or f"call{turn}_{i}"
             if said.strip():
@@ -1725,7 +1742,7 @@ def peek(g, frm):
     tm = g.get("tm") or {}; n = int(tm.get("predicted_n") or 0); d = tm.get("draft_n") or 0
     tps = round(float(tm.get("predicted_per_second") or 0), 1) if n >= 5 else 0
     t = g["text"]
-    if not g["done"] and g["tools"]:
+    if not g["done"]:
         i = min([x for x in (t.find("<tool_call", frm), t.find("<function=", frm)) if x >= 0], default=-1); j = t.rfind("<")
         t = t[:i] if i >= 0 else t[:j] if j >= frm and len(t) - j < 12 else t
     v = {"text": t[frm:], "at": max(frm, len(t)), "think": g["think"], "done": g["done"], "err": g["err"], "act": doing(g), "tps": tps, "n": n, "sec": round(time.time() - g["t"]) if g["go"] and not g["first"] else 0, "pct": g["read_"], "slow": st.get("slow", "")}
@@ -1998,7 +2015,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30p',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30q',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -2360,7 +2377,7 @@ async function answer(c){
   if(!rt.fake&&left()<6&&Date.now()-(ls.get('bounce')||0)>120000){ask(c,true);saveC(c).then(()=>signin(true));return}   // 返事の途中で切れないように
   const L=line(),web=S.web,g={id:uid(),L,web,py:S.py,wait:web?'検索しています':'読んでいます'};
   g.body={id:g.id,think:S.think,web,py:S.py,day:new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'}),links:[...new Set(c.msgs.flatMap(x=>(x.src||[]).map(y=>y.url)))].slice(-40),
-    messages:[...(S.sys.trim()?[{role:'system',content:S.sys.trim()}]:[]),...c.msgs.map(({role,content,runs},i)=>({role,content,...(runs?.length&&i>c.msgs.length-8?{runs:runs.filter(x=>['done','err'].includes(x.state)).map(x=>({code:x.code,out:x.out.slice(0,1500)}))}:{})}))]};
+    messages:[...(S.sys.trim()?[{role:'system',content:S.sys.trim()}]:[]),...c.msgs.map(({role,content,runs},i)=>({role,content:role==='assistant'?nocall(content):content,...(runs?.length&&i>c.msgs.length-8?{runs:runs.filter(x=>['done','err'].includes(x.state)).map(x=>({code:x.code,out:x.out.slice(0,1500)}))}:{})}))]};
   ask(c,false);saveC(c);job(c,g);
   if(pumping||rt.s!=='ready')hand(g);else pump();
 }
@@ -2468,6 +2485,8 @@ async function copy(t,b){const o=b.lastChild;let ok=true;try{await navigator.cli
 const okurl=u=>{try{return/^https?:$/.test(new URL(u).protocol)}catch{return false}};
 const link=(u,...x)=>{const a=el('a');if(okurl(u)){a.href=u;a.target='_blank';a.rel='noopener noreferrer'}a.append(...x);return a};
 const srcs=L=>{const b=el('div','src');b.append(el('b','','出典'));L.forEach(x=>{let h='';try{h=new URL(x.url).hostname}catch{}b.append(link(x.url,`${x.n}. ${x.title}`,el('i','',h)))});return b};
+const CALL=/\s*(?:<tool_call>\s*)?(?:<function=(?:run_python|web_search|open_page|view_source|save_file|page_links)>|\{\s*"name"\s*:\s*"(?:run_python|web_search|open_page|view_source|save_file|page_links)")[\s\S]*?(?:<\/function>\s*(?:<\/tool_call>)?|<\/tool_call>|$)/g;
+const nocall=t=>t&&/<function=|<tool_call>/.test(t)?t.replace(CALL,'').trim()||'（道具の呼び出しだけで終わった返事です。「書き直す」で答え直せます）':t;      // 前の版で保存した返事にも残っている
 const RAN={check:'コードを点検しています',ask:'実行してよいですか',run:'Pythonを実行しています',done:'Pythonを実行しました',err:'Pythonを実行して、エラーが出ました',bad:'コードの書き方に誤りがありました',no:'実行できないコードでした',cut:'Pythonは実行していません',stop:'Pythonを途中で止めました'};
 function ran(m,g){                            // 動かしたコードと結果。止めて聞いているときだけ、開いてボタンを出す
   const f=document.createDocumentFragment();
@@ -2500,9 +2519,9 @@ function draw(){
     if(m.role==='user'){d.append(el('div','',m.content));if(last&&!jobs.has(c.id))d.append(el('div','w','準備ができたら送ります'))}
     else{const t=el('div','t');d.append(t);
       const gen=jobs.get(c.id);if(gen&&gen.m===m){d.id='live';const box=el('div');box.id='box';box.append(ran(m,gen));d.prepend(box);gen.boxed=false;if(m.content)md(t,m.content);else t.append(el('div','wait',gen.wait));d.append(el('div','w sp',speed(m)))}
-      else{d.prepend(ran(m));refs=m.src;md(t,m.content);refs=null;if(m.files?.length)d.append(...m.files.map(card));if(m.src?.length)d.append(srcs(m.src));if(m.note)d.append(el('div','w',m.note));if(m.err)d.append(el('div','bad',m.err));
+      else{d.prepend(ran(m));refs=m.src;md(t,nocall(m.content));refs=null;if(m.files?.length)d.append(...m.files.map(card));if(m.src?.length)d.append(srcs(m.src));if(m.note)d.append(el('div','w',m.note));if(m.err)d.append(el('div','bad',m.err));
         const a=el('div','act');
-        if(m.content){const b=el('button');b.append(ic('copy'),'コピー');b.onclick=()=>copy(m.content,b);a.append(b)}
+        if(m.content){const b=el('button');b.append(ic('copy'),'コピー');b.onclick=()=>copy(nocall(m.content),b);a.append(b)}
         if(last){const b=el('button');b.append(ic('redo'),'書き直す');b.onclick=()=>{if(jobs.has(c.id))return;cutPics([c.msgs.pop()]);draw();paint();if(rt.up)answer(c);else{ask(c,true);saveC(c);toast('モデルを起動すると送ります')}};a.append(b)}
         if(m.tps&&m.content)a.append(el('span','sp',speed(m)));
         d.append(a)}}
@@ -2579,30 +2598,36 @@ function names(){
     r.append(a,x);box.append(r)});
 }
 
-/* ---- キーボードと画面のずれ。キーボードが出ている間は、見えている範囲にぴったり合わせて、入力欄をキーボードのすぐ上に置く。
-   iOSでは、閉じたあとに画面が上へずれたまま残ることがあるので、そのときだけ戻す。文字の欄を選んでいる間は、iOSの動きを打ち消さない ---- */
-let slid=0,slidAt=0,told1=false,told2=false;const vv=window.visualViewport,root=document.documentElement;
+/* ---- キーボードと画面のずれ。画面はいつも上の端に置き、高さだけを、見えている分に合わせる。
+   iOSが画面をずらした量（offsetTop）は古い値のまま残ることがあるので、位置合わせには使わない。ずれは追いかけずに、元へ戻す。
+   欄を選んだ瞬間に先に縮めておくと、欄は初めからキーボードの上にあり、iOSが画面をずらす理由がなくなる ---- */
+const vv=window.visualViewport,root=document.documentElement,ios='standalone' in navigator&&navigator.maxTouchPoints>0;
+let kbh=0,seenKb=false,at0=0,wide=0,back0=0,shook=0,kbLog='',kbT=0;
 const field=()=>{const a=document.activeElement;return a&&!a.readOnly&&(a.tagName==='TEXTAREA'||a.tagName==='INPUT'&&a.type==='text')?a:null};
-function fit(){                              // 見えている範囲に合わせる
-  const b=document.body,h=Math.round(vv.height)+'px',was=root.style.getPropertyValue('--vh'),fresh=!root.classList.contains('kb')||was!==h,end=near(),f=field();
-  if(slid){slid=0;b.style.transform=''}
-  root.style.setProperty('--vh',h);if(fresh)root.style.setProperty('--vt',vv.offsetTop+'px');root.classList.add('kb');
-  const d=vv.offsetTop-b.getBoundingClientRect().top;if(Math.abs(d)>1)root.style.setProperty('--vt',(parseFloat(root.style.getPropertyValue('--vt'))||0)+d+'px');
-  if(!fresh)return;if(end)bottom(true);
-  const s=f?.closest('.sheet,main');if(s){const r=f.getBoundingClientRect(),q=s.getBoundingClientRect();if(r.bottom>q.bottom-12||r.top<q.top+12)s.scrollTop+=r.height>q.height-24?r.top-q.top-12:r.bottom>q.bottom-12?r.bottom-q.bottom+12:r.top-q.top-12}
-  if(!told2){told2=true;jot('キーボード',Math.round(vv.offsetTop)+'+'+h,innerHeight+'/'+root.clientHeight,Math.round($('text').getBoundingClientRect().bottom))}}
+const slip=()=>Math.round(Math.max(scrollY||0,root.scrollTop,document.body.scrollTop,vv.offsetTop||0));
+function lay(h){                              // 高さを決める。0は画面いっぱい
+  if(h!==kbh){const end=near();kbh=h;if(h)root.style.setProperty('--vh',h+'px');root.classList.toggle('kb',!!h);if(end)bottom(true)}
+  const f=h&&field(),s=f&&f.closest('.sheet,main');if(!s)return;
+  const r=f.getBoundingClientRect(),q=s.getBoundingClientRect();if(r.bottom>q.bottom-12||r.top<q.top+12)s.scrollTop+=r.height>q.height-24||r.bottom<=q.bottom-12?r.top-q.top-12:r.bottom-q.bottom+12}
+function level(){const p=slip();if(p>1){wide=Math.max(wide,p);back0++;scrollTo(0,0);root.scrollTop=document.body.scrollTop=0}}
 function settle(){
-  if(!vv||document.hidden||vv.scale>1.05)return;clearTimeout(slidAt);const f=field(),b=document.body;
-  if(vv.height<innerHeight-120||f&&vv.height<root.clientHeight-120){fit();return}
-  if(root.classList.contains('kb')){const end=near();root.classList.remove('kb');if(end)bottom(true)}
-  if(f){if(slid){slid=0;b.style.transform=''}return}
-  if(scrollY||root.scrollTop||b.scrollTop){scrollTo(0,0);root.scrollTop=b.scrollTop=0}
-  const off=Math.round(Math.max(vv.offsetTop,slid-b.getBoundingClientRect().top)),to=off>1&&off<innerHeight/2?off:0;
-  if(to!==slid){slid=to;b.style.transform=to?`translateY(${to}px)`:'';if(to&&!told1){told1=true;jot('画面のずれ',to+'px',Math.round(vv.offsetTop),Math.round(vv.height)+'/'+innerHeight)}}
-  if(slid)slidAt=setTimeout(settle,600)}
-const settles=()=>{for(const t of [0,150,400,900,1600])setTimeout(settle,t)};
+  if(!vv||document.hidden||vv.scale>1.05)return;
+  const f=field(),short=vv.height<Math.max(innerHeight,root.clientHeight)-120;
+  if(f&&short){seenKb=true;const h=Math.round(vv.height);lay(h);if(ios)ls.set('kbh',[innerWidth,h]);level();return}
+  if(f){if(kbh&&(seenKb||Date.now()-at0>1500&&innerWidth>500))lay(0);if(kbh)level();return}      // 欄は選ばれているが、キーボードの高さがまだ届いていない
+  lay(0);level();
+  if(slip()>1&&!short&&Date.now()-shook>4000&&Date.now()-at0>700){shook=Date.now();root.style.height='calc(100% + 2px)';scrollTo(0,1);scrollTo(0,0);root.style.height='';jot('画面のずれ',kbNow())}}
+const kbNow=()=>{const n=Math.round,r=q=>{const b=$(q).getBoundingClientRect();return n(b.top)+'から'+n(b.bottom)};return`off${n(vv.offsetTop)} page${n(vv.pageTop)} sy${n(scrollY)} vv${n(vv.height)} in${innerHeight} cl${root.clientHeight} 画面${r('app')} 欄${r('text')} 高さ${kbh} 最大のずれ${wide} 戻した${back0} ${navigator.standalone?'ホーム画面':'ブラウザー'}`};
+const settles=()=>{for(const t of [0,60,150,300,500,900,1600])setTimeout(settle,t)};
+addEventListener('focusin',()=>{if(!field())return;at0=Date.now();seenKb=false;wide=back0=0;
+  if(vv&&ios&&!kbh&&vv.scale<=1.05){const g=ls.get('kbh');lay(g&&g[0]===innerWidth?g[1]:Math.round(innerHeight*.53))}      // 前に見た高さか、おおよその高さ
+  settles();clearTimeout(kbT);kbT=setTimeout(()=>{if(!field())return;const s=kbNow();if(s!==kbLog){kbLog=s;jot('キーボード',s)}},1300)});
+addEventListener('focusout',()=>{setTimeout(()=>{if(!field()){lay(0);if(vv)level()}},0);settles()});
 if(vv){vv.addEventListener('resize',settles);vv.addEventListener('scroll',settles)}
-for(const e of ['focusin','focusout','scroll','pageshow','orientationchange'])addEventListener(e,settles,{passive:true});document.addEventListener('visibilitychange',settles);
+for(const e of ['scroll','resize','pageshow','orientationchange'])addEventListener(e,settles,{passive:true});document.addEventListener('visibilitychange',settles);
+document.addEventListener('touchmove',e=>{    // キーボードが出ている間、動かす中身のない所をなぞっても、画面ごと動かさない
+  if(!kbh||e.touches.length>1||!e.cancelable||e.target.closest?.('textarea,input'))return;
+  const s=e.target.closest?.('main,.sheet,#list');if(!s||s.scrollHeight<=s.clientHeight+1)e.preventDefault()},{passive:false});
 
 /* ---- 新しい版。勝手には切り替えない ---- */
 let newer=null,looked=0,moving=false;
