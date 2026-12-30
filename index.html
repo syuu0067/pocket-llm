@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-A8ijXuMBdZ91Ezw2UB6Wu8eX6HbmJFNH5ZBqe/o14ro='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Rd6Ow8nzN/gUA9nZ9X9pSv7c+w0L1hKqihH6FkLkQao='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -175,7 +175,8 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
   <button class="big sub" id="regpu" hidden style="margin:-4px 0 18px"></button>
   <label class="fl">さわらないとき、GPUを返すまで<select id="idle"><option value="5">5分</option><option value="10">10分</option><option value="15">15分</option><option value="30">30分</option><option value="60">60分</option></select></label>
   <label class="fl">つなぐ先<select id="mode"><option value="sample">見本</option><option value="colab">Google Colab</option></select></label>
-  <label class="fl">Pythonの実行<select id="py"><option value="auto">おまかせ（あやしいときだけ聞く）</option><option value="ask">毎回きく</option><option value="">使わない</option></select></label>
+  <label class="fl">Pythonの実行<select id="py"><option value="auto">auto（あやしいときだけ聞く）</option><option value="ask">ask（毎回聞く）</option><option value="turbo">turbo（すべて許可）</option><option value="">off（使わない）</option></select></label>
+  <p class="note" id="pynote" style="margin:-8px 0 14px" hidden></p>
   <label class="fl">返事の先読み（速くする仕組み）<select id="spec"><option value="">おまかせ</option><option value="0">使わない</option></select></label>
   <button class="big sub" id="bell">終わったら通知する</button>
   <button class="big sub" id="belltest" hidden>通知を試す（8秒後に届きます）</button>
@@ -1319,11 +1320,14 @@ def run_python(g, code=""):
     act(g, "コードを動かす準備をしています"); pyok.wait(90)
     if not pybox["on"]: note(g, "このColabではPythonを実行できません（" + pybox["why"] + "）"); g["never"] = True; return "ここではPythonを実行できません。実行せずに答えてください。"
     r = {"code": code[:20000], "state": "check", "why": "", "out": "", "sec": 0, "chk": 0, "pics": 0, "at": len(g["text"])}; g["runs"].append(r)
-    act(g, "コードを点検しています"); how, why = inspect_code(code)
+    if g["py"] == "turbo":                            # 点検も確認もしない。閉じきれないColabでだけ、だまって動かさずに聞く
+        shut = [n for k, n in (("net", "通信"), ("files", "フォルダーの外")) if not pybox[k]]
+        how, why = ("ask", "turboですが、このColabでは" + "と".join(shut) + "を閉じきれない") if shut else ("ok", "")
+    else: act(g, "コードを点検しています"); how, why = inspect_code(code)
     if how == "bad": mark(g, r, state="bad", out=why); return "コードの書き方に誤りがあります。直して、もう一度実行してください。\n" + why
     if how == "no": mark(g, r, state="no", why=why); return f"実行しませんでした。{why}。別の書き方にするか、実行せずに答えてください。"
-    if how == "ok":
-        if g["py"] == "ask": how, why = "ask", "毎回きく設定になっている"
+    if how == "ok" and g["py"] != "turbo":
+        if g["py"] == "ask": how, why = "ask", "ask（毎回聞く）の設定になっている"
         else:
             why, r["chk"] = judge(g, code); how = "ask" if why else "ok"
     if g["stop"]: return ""
@@ -1556,7 +1560,7 @@ def sync(b):
             if x["id"] in gens: continue              # 同じ番号の送り直しは二重に作らない
             gens[x["id"]] = dict(id=x["id"], text="", think=0, first=None, done=False, err="", cut=False, stop=False, go=False, tools=[], refs=[], src=[], since=0, read_=0, warn=[], read=set(), may=set(),
                                  tried=0, hits=0, shut=False, why="", act="", list={}, code=False, runs=[], pics=[], docs=[], parts=[], rv=0, ran=0, yes=None, never=False, dir="", asked=[], py="", t=time.time(), ctx=8192,
-                                 args=(x["messages"], bool(x.get("think")), bool(x.get("web")), x.get("links") or [], str(x.get("day") or ""), x.get("py") if x.get("py") in ("auto", "ask") else ""))
+                                 args=(x["messages"], bool(x.get("think")), bool(x.get("web")), x.get("links") or [], str(x.get("day") or ""), x.get("py") if x.get("py") in ("auto", "ask", "turbo") else ""))
             for k in [k for k, g in gens.items() if g["done"]][:max(0, len(gens) - 40)]: gens.pop(k)
             cv.notify_all()
     ids, acts, box_, end = b.get("ids") or {}, b.get("acts") or {}, b.get("box") or {}, time.time() + min(b.get("hold", 0), 60)
@@ -1813,7 +1817,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30n',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30o',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -2373,7 +2377,7 @@ function facts(){
   $('facts').textContent='';F.forEach(([a,b])=>$('facts').append(el('dt','',a),el('dd','',b)));
   const tk=rt.s==='ready'&&spent(rt.times);if(tk)$('facts').append(el('dt','','起動の時間'),el('dd','',tk));
   if(rt.s==='ready'&&!rt.fake){$('facts').append(el('dt','','先読み'),el('dd','',rt.spec?'あり（'+rt.spec+'つ先まで）':rt.head?'なし':(rt.want?.model||'').startsWith('q4')?'なし（このモデルでは、かえって遅くなるため）':'なし（このモデルには付いていません）'));if(rt.bench)$('facts').append(el('dt','','速さの測定'),el('dd','',benchText(rt.bench)))}
-  if(rt.s==='ready'&&!rt.fake&&S.py&&rt.py)$('facts').append(el('dt','','Python'),el('dd','',!rt.py.on?'使えません（'+rt.py.why+'）':!rt.py.net?'毎回聞きます（通信を閉じきれないため）':'使えます'));
+  if(rt.s==='ready'&&!rt.fake&&S.py&&rt.py)$('facts').append(el('dt','','Python'),el('dd','',!rt.py.on?'使えません（'+rt.py.why+'）':!rt.py.net||S.py==='turbo'&&!rt.py.files?'毎回聞きます（'+(rt.py.net?'フォルダーの外':'通信')+'を閉じきれないため）':'使えます（'+S.py+'）'));
   $('speed').hidden=!(rt.s==='ready'&&!rt.fake&&rt.head);
   const sw=$('swaps'),L=rt.s==='ready'?others():[],k=JSON.stringify([L,rt.have]);if(sw.dataset.k!==k){sw.dataset.k=k;sw.textContent='';
     if(L.length)sw.append(el('p','note','モデルの切り替え（GPUは借りたままです）'));
@@ -2465,7 +2469,7 @@ $('start').onclick=()=>{if(rt.kind==='auth'&&rt.held){signin(false);return}if(rt
 $('menu').onclick=()=>{names();sheet('side')};$('chip').onclick=()=>{facts();sheet('info')};
 $('new').onclick=$('new2').onclick=()=>{cur=null;draw();paint();close()};
 $('veil').onclick=$('closeinfo').onclick=$('closeset').onclick=close;
-$('openset').onclick=()=>{$('sys').value=S.sys;$('spec').value=S.nospec?'0':'';$('py').value=S.py;bellPaint();unsure();lookGpus();$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
+$('openset').onclick=()=>{$('sys').value=S.sys;$('spec').value=S.nospec?'0':'';$('py').value=S.py;pyPaint();bellPaint();unsure();lookGpus();$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
 $('sys').onchange=e=>{S.sys=e.target.value;saveS()};
 $('idle').onchange=e=>{S.idle=+e.target.value;saveS();if(rt.s==='ready')line().op('idle',{idle:S.idle},'ctl').catch(()=>{})};
 async function mode(v){
@@ -2485,7 +2489,8 @@ $('signout').onclick=()=>{if(rt.held||!['off','error'].includes(rt.s)&&!rt.fake)
   const v=tok?.v;forget();ls.set('signed',false);S.mode='sample';saveS();rt={s:'off'};if(v)fetch(REVOKE,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:v})}).catch(()=>{});cur=null;draw();paint();close();toast('サインアウトしました')};
 $('mode').onchange=e=>mode(e.target.value);$('connect').onclick=()=>{if(rt.s==='error'&&!rt.held)rt={s:'off'};mode('colab')};
 $('think').onclick=()=>{S.think=!S.think;saveS();paint()};
-$('py').onchange=e=>{S.py=e.target.value;saveS()};
+const pyPaint=()=>{const n=$('pynote'),k=rt.s==='ready'&&!rt.fake&&rt.py?.on&&!(rt.py.net&&rt.py.files);n.hidden=S.py!=='turbo';n.textContent='点検も確認もせず、すぐに動かします。通信と、専用フォルダーの外は閉じたままです。'+(k?'いまのColabではそこを閉じきれないため、動かす前に聞きます。':'')};
+$('py').onchange=e=>{S.py=e.target.value;saveS();pyPaint()};
 $('bell').onclick=()=>ringer?bellOff():bellOn();
 $('belltest').onclick=async()=>{bellState('test');try{const v=await real.op('chime',await withBell({}),'ctl');toast(v.ok?'8秒後に送ります。いまアプリを閉じてみてください':'送れませんでした')}catch(e){toast(explain(e).message)}};
 $('spec').onchange=e=>{S.nospec=e.target.value==='0';saveS();if(rt.s==='ready'&&!rt.fake&&rt.head){if(jobs.size)toast('次の起動から変わります');else tune([S.nospec?0:S.spec[shelfOf(rt.want)]||2])}};
