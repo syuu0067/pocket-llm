@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-GDr0iQfbTOinhpEQsHz4RfSxmcQF2w0siRc41g6W2Pg='; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; connect-src https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-QhL9mfkG5ShF+97/hTpIh80+p3NtZ+93+UmW9xBMHdM='; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; connect-src https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -79,6 +79,7 @@ select,input[type=text],textarea.f{border:1px solid var(--line);background:var(-
 .bad{color:var(--red);font-size:14px}
 footer{padding:8px max(10px,env(safe-area-inset-right,0px)) calc(8px + env(safe-area-inset-bottom,0px)) max(10px,env(safe-area-inset-left,0px));border-top:1px solid var(--line)}
 #strip{display:flex;gap:10px;align-items:center;font-size:14px;padding:2px 6px 8px}#strip span{flex:1}#strip button{color:var(--red);font-weight:600;min-height:40px;padding:0 8px;flex:none}
+[data-s=error] #strip{flex-wrap:wrap;justify-content:flex-end;gap:0 10px}[data-s=error] #strip span{flex:1 0 100%;overflow-wrap:anywhere}
 .box{display:flex;align-items:flex-end;gap:4px;background:var(--soft);border-radius:26px;padding:4px}
 #text{flex:1;border:0;background:none;resize:none;padding:10px 6px 10px 14px;font-size:16px;line-height:1.5;max-height:150px;height:44px;outline:0}
 .box:focus-within{box-shadow:0 0 0 2px var(--red)}
@@ -87,7 +88,7 @@ footer{padding:8px max(10px,env(safe-area-inset-right,0px)) calc(8px + env(safe-
 .veil{position:fixed;inset:0;background:#0008;z-index:5;border:0;width:100%;border-radius:0}
 .sheet{position:fixed;z-index:6;background:var(--bg);overflow-y:auto;overscroll-behavior:contain}
 #side{inset:0 auto 0 0;width:min(320px,86vw);padding:calc(12px + env(safe-area-inset-top,0px)) 12px calc(16px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:4px}
-#info,#set,#google{left:0;right:0;bottom:0;max-width:780px;margin:auto;max-height:86%;border-radius:22px 22px 0 0;padding:20px 20px calc(22px + env(safe-area-inset-bottom,0px))}
+#info,#set,#google,#logs{left:0;right:0;bottom:0;max-width:780px;margin:auto;max-height:86%;border-radius:22px 22px 0 0;padding:20px 20px calc(22px + env(safe-area-inset-bottom,0px))}
 .sheet h2{font-size:19px;margin:0 0 10px;line-height:1.4}
 #list{flex:1;overflow-y:auto;margin:8px 0}
 .c{display:flex;align-items:center;border-radius:12px}.c.on{background:var(--soft)}
@@ -129,7 +130,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
     <div id="log" aria-live="polite"></div>
   </main>
   <footer>
-    <div id="strip" hidden><span id="striptext"></span><button id="stripgo"></button></div>
+    <div id="strip" hidden><span id="striptext"></span><button id="striplog" hidden>記録をコピー</button><button id="stripgo"></button></div>
     <div class="box">
       <button id="think" aria-pressed="false">思考モード</button>
       <textarea id="text" rows="1" placeholder="メッセージ" aria-label="メッセージ" enterkeyhint="enter"></textarea>
@@ -154,8 +155,13 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
   <label class="fl">モデルへの指示<textarea class="f" id="sys" rows="4" placeholder="例：くだけた口調で、短く答えて"></textarea></label>
   <label class="fl">さわらないとき、GPUを返すまで<select id="idle"><option value="5">5分</option><option value="10">10分</option><option value="15">15分</option><option value="30">30分</option><option value="60">60分</option></select></label>
   <label class="fl">つなぐ先<select id="mode"><option value="sample">見本</option><option value="colab">Google Colab</option></select></label>
+  <button class="big sub" id="copylog">記録をコピー</button>
   <button class="big sub" id="opengoogle">Googleとの接続</button>
   <button class="big sub" id="closeset">閉じる</button>
+  <p class="note" id="ver"></p>
+</section>
+<section class="sheet" id="logs" hidden role="dialog" aria-label="記録">
+  <h2>記録</h2><textarea class="f" id="diary" rows="12" readonly></textarea><button class="big sub" id="closelogs">閉じる</button>
 </section>
 <section class="sheet" id="google" hidden role="dialog" aria-label="Googleとの接続">
   <h2>Googleとの接続</h2>
@@ -216,7 +222,7 @@ def files(repo, q):
     try:
         sib = HfApi().model_info(repo, files_metadata=True).siblings
     except Exception as e:
-        raise Oops(f"モデルの置き場所を開けません（{type(e).__name__}）")
+        raise Oops(f"モデルの置き場所を開けません（{type(e).__name__}: {str(e)[:120]}）")
     got = [(s.rfilename, s.size or 0) for s in sib
            if s.rfilename.endswith(".gguf") and hit.search(s.rfilename) and not skip.search(s.rfilename)]
     if not q.upper().startswith("UD-"):
@@ -268,7 +274,7 @@ def fetch(repo, fs):
         for f, n in need:
             hf_hub_download(repo, f, local_dir=d)
     except Exception as e:
-        raise Oops(f"モデルを取り寄せられません（{type(e).__name__}）")
+        raise Oops(f"モデルを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）")
     finally:
         end.set()
     say(done=total, total=total)
@@ -305,7 +311,7 @@ def setup(w):
         box = {}
         def eng():
             try: box["exe"] = engine()
-            except Exception as e: box["err"] = f"実行エンジンを取り寄せられません（{type(e).__name__}）"
+            except Exception as e: box["err"] = f"実行エンジンを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）"
         t = threading.Thread(target=eng, daemon=True); t.start()
         say(stage="download", total=sum(n for _, n in fs))
         gguf = fetch(repo, fs)
@@ -416,6 +422,9 @@ def ops(op, b):
     if op == "stop":
         if b["id"] in gens: gens[b["id"]]["stop"] = True
         return {"ok": True}
+    if op == "log":
+        t = lambda f: open(f"{ROOT}/{f}", errors="replace").read()[-1500:] if os.path.exists(f"{ROOT}/{f}") else ""
+        return {"agent": json.dumps(st, ensure_ascii=False) + " " + t("agent.log")[-600:], "llm": t("llm.log")[-650:]}
     if op == "idle": idle = b["idle"]; return {"ok": True}
     if op == "bye":
         threading.Thread(target=leave, daemon=True).start(); return {"ok": True}
@@ -488,6 +497,16 @@ async function openStore(){                 // 会話はこの端末の中だけ
   }catch{$('where').textContent='この画面では会話を保存できません'}
 }
 
+/* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
+let diary=ls.get('diary')||[];
+const VER='2026-12-30b',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
+async function copylog(b){
+  let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
+  const t='ポケットLLMの記録 '+VER+'\n状態 '+rt.s+' '+(rt.gpu||'')+' '+(rt.err||'')+'\n'+diary.join('\n')+more;
+  const done=ok=>{b.textContent='記録をコピー';toast(ok?'記録をコピーしました':'コピーできませんでした')};
+  try{await navigator.clipboard.writeText(t);done(true)}catch{const a=el('textarea');a.value=t;a.style.cssText='position:fixed;opacity:0';document.body.append(a);a.select();const k=document.execCommand('copy');a.remove();if(k)done(true);else{$('diary').value=t;sheet('logs');b.textContent='記録をコピー'}}}
+
 /* ---- Googleへのサインイン ---- */
 const here=location.origin+location.pathname.replace(/index\.html$/,'');
 let tok=ls.get('token');
@@ -523,7 +542,7 @@ const slot=async()=>{for(;;){const n=Date.now();while(stamps.length&&n-stamps[0]
   if(stamps.length<6){stamps.push(n);ls.set('calls',stamps);return}await sleep(62050-(n-stamps[0]))}};     // Googleの決まり: 1分に6回まで
 const pace=min=>{                                                                     // 残り回数をならして、1回をどれだけ待つか
   const n=Date.now(),a=stamps.filter(x=>n-x<62000),left=4-a.length,wait=a.length?62-(n-a[0])/1000:0;   // この1回と、次の送信の分を残す
-  return left>0?Math.max(min,Math.min(16,wait/(left+1))):Math.min(58,Math.max(min,wait+.5))};
+  return left>0?Math.max(min,Math.min(16,wait/(left+1))):Math.min(45,Math.max(min,wait+.5))};
 const soon=()=>{const n=Date.now(),a=stamps.filter(x=>n-x<62000);return a.length<3?2.5:6},
   jam=()=>{const n=Date.now(),a=stamps.filter(x=>n-x<62000);return a.length<6?0:62100-(n-a[a.length-6])};
 function explain(e){
@@ -540,12 +559,13 @@ function explain(e){
 const real={
   async tool(t,input){
     if(left()<=0)throw new Err('Googleへのサインインが切れました','auth');
-    const c=new AbortController(),k=setTimeout(()=>c.abort(),100000);let R,x;
+    const c=new AbortController(),k=setTimeout(()=>c.abort(),t==='create_runtime'?280000:100000),t0=Date.now();let R,x;
     try{R=await fetch(MCP,{method:'POST',signal:c.signal,cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',headers:{Authorization:'Bearer '+tok.v,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
         body:JSON.stringify({jsonrpc:'2.0',id:uid(),method:'tools/call',params:{name:t,arguments:input}})});x=await R.text()}
-    catch(e){throw new Err('Googleから返事がありません。通信を確かめてください','net')}finally{clearTimeout(k)}
+    catch(e){jot(t,'通信できず',e.name,e.message,Date.now()-t0+'ms');throw new Err('Googleから返事がありません。通信を確かめてください','net')}finally{clearTimeout(k)}
     let j=null;try{j=JSON.parse(x)}catch{for(const l of x.split('\n'))if(l.startsWith('data:'))try{const v=JSON.parse(l.slice(5));if(v.result||v.error)j=v}catch{}}
     const said=(j?.result?.content||[]).map(v=>v.text||'').join('\n');
+    jot(t,R.status,Date.now()-t0+'ms',!R.ok||!j||j.error||j.result?.isError?'失敗 '+(j?.error?.message||said||x.slice(0,300)):t==='list_runtime_specs'?JSON.stringify((j.result.structuredContent?.runtimeSpecs||[]).map(v=>[v.key?.accelerator,v.key?.shape,v.eligible])):'');
     if(R.status===401){forget();throw new Err('Googleへのサインインが切れました','auth')}
     if(R.status>=500)throw new Err('Googleから返事がありません（'+R.status+'）','net');
     if(!R.ok||!j||j.error||j.result?.isError)throw explain({code:R.status===429?'rate_limited':'tool_error',message:(R.status===403?'PERMISSION_DENIED ':R.status===404?'NOT_FOUND ':'')+(j?.error?.message||said||'HTTP '+R.status)});
@@ -557,9 +577,10 @@ const real={
     for(let i=0;;i++){await slot();
       let r;try{r=await this.tool('execute_code',{session:rt.name+'/sessions/'+sess,executionId:uid(),code})}
       catch(e){if(e.kind==='slow'&&i<3){await sleep(8000*(i+1)+Math.random()*2000);continue}throw e}
+      if(r.executionError)jot('中のエラー',r.executionError.name,r.executionError.value,String(r.executionError.traceback||'').slice(-400));
       if(r.executionError){const n=r.executionError.name||'';throw new Err(n==='URLError'||n==='ConnectionRefusedError'?'モデルとの接続が切れました':'Colabの中でエラーが出ました（'+n+' '+String(r.executionError.value||'').slice(0,120)+'）',n==='URLError'?'gone':'other')}
       const line=String(r.stdout||'').trim().split('\n').pop();
-      try{return JSON.parse(line)}catch{throw new Err('Colabの返事を読めませんでした','net')}}
+      try{return JSON.parse(line)}catch{jot('読めない返事',String(r.stdout||'').slice(-200),String(r.stderr||'').slice(-300));throw new Err('Colabの返事を読めませんでした','net')}}
   },
   op(op,b,sess='chat'){return this.exec(sess,`import json,urllib.request as u
 print(u.urlopen(u.Request("http://127.0.0.1:47111/${op}",json.dumps(${this.py(b)}).encode()),timeout=90).read().decode())`)},
@@ -605,7 +626,7 @@ let rt={s:'off'},specs=null,turn=0;
 const set=o=>{Object.assign(rt,o);paint()};
 const order=()=>S.gpu==='auto'?model(S.model).gpus:[S.gpu];
 function specFor(g){
-  const k=(specs||[]).filter(x=>x.key?.accelerator===g&&x.eligible!==false).map(x=>x.key);
+  const any=(specs||[]).some(x=>x.eligible===true),k=(specs||[]).filter(x=>x.key?.accelerator===g&&(any?x.eligible===true:x.eligible!==false)).map(x=>x.key);
   const p=g==='T4'?'SHAPE_STANDARD':'SHAPE_HIGHMEM';return k.find(x=>x.shape===p)||k[0]}
 async function boot(){
   if(S.model==='custom'&&(!/^[\w.-]+\/[\w.-]+$/.test(S.repo)||!/^[\w.-]+$/.test(S.quant))){$('repo').focus();toast('置き場所と圧縮の種類を入れてください');return}
@@ -623,12 +644,13 @@ async function boot(){
       try{let r;for(let i=0;;i++){try{r=await L.tool('create_runtime',{requestId,runtimeId:id,runtime:{runtimeSpec:key}});break}
           catch(e){if(e.kind!=='net'||i>3)throw e;if(!ok())break}}         // 同じ番号なので、二重には借りない
         if(!ok()){drop(L,r?.name||'runtimes/'+id);return}
-        set({name:r.name||rt.name,t:Date.now(),step:1});last=null;break}
-      catch(e){last=e;if(e.kind!=='full'||!ok())break}}
+        set({name:r.name||rt.name,t:Date.now(),step:1});if(!rt.fake)ls.set('mine',rt.name);last=null;break}
+      catch(e){last=e;if(e.kind!=='full')drop(L,'runtimes/'+id);if(['net','auth','slow','setup'].includes(e.kind)||!ok())break}}
     if(last)throw last;
-    let v=await L.begin({want,idle:S.idle});
+    let v;for(let i=0;;i++){try{v=await L.begin({want,idle:S.idle});break}catch(e){          // 借りた直後は、まだつながらないことがある
+      if(!ok())return;if(i>4||!['gone','net','slow'].includes(e.kind))throw e;await sleep(4000+3000*i)}}
     await follow(L,v,my);
-  }catch(e){if(ok())fail(e)}
+  }catch(e){if(!ok())return;if(e.kind==='gone'&&rt.step>0&&!rt.fake){drop(L,rt.name);e=new Err('GPUとの接続が切れたため、GPUを返しました。もう一度起動してください','lost');rt.step=0}if(ok())fail(e)}
 }
 async function follow(L,v,my){
   let miss=0;
@@ -639,10 +661,10 @@ async function follow(L,v,my){
     const sp=v.done&&rt.last&&v.done>rt.last.d?(v.done-rt.last.d)/((Date.now()-rt.last.t)/1000):rt.speed;
     set({step:{gpu:1,download:2,load:3,ready:4}[v.stage]||1,done:v.done,total:v.total,speed:sp,last:{d:v.done||0,t:Date.now()},hw:v.gpu,gb:v.gb});
     if(v.stage==='ready'){set({s:'ready'});flush();return}
-    try{v=await L.op('status',{stage:v.stage,hold:15});miss=0}catch(e){if(e.kind!=='net'||++miss>4)throw e;await sleep(3000)}
+    try{v=await L.op('status',{stage:v.stage,hold:15});miss=0}catch(e){if(e.kind!=='net'||++miss>6)throw e;while(document.hidden)await sleep(500);await sleep(3000)}
   }
 }
-function fail(e){e=explain(e);const lost=e.kind==='gone';set({s:lost?'off':'error',err:e.message,kind:e.kind,held:!lost&&rt.step>0});if(lost)toast(e.message)}
+function fail(e){e=explain(e);jot('停止',e.kind,e.message);const lost=e.kind==='gone';set({s:lost?'off':'error',err:e.message,kind:e.kind,held:!lost&&rt.step>0});if(lost)toast(e.message)}
 async function drop(L,name){for(let i=0;i<3;i++){try{await L.tool('delete_runtime',{name,allowMissing:true});return true}catch(e){if(e.kind==='gone')return true;if(e.kind!=='net'&&e.kind!=='slow')return false;await sleep(2500)}}return false}
 async function bye(){
   const L=line(),name=rt.name,had=rt.step>0||rt.s==='ready';turn++;close();stopGen(true);
@@ -655,7 +677,7 @@ async function resume(){                     // 前に起動したままのGPU�
   if(!live()||rt.s!=='off')return;
   const my=++turn;
   try{
-    const r=await real.tool('list_runtimes',{}),m=(r.runtimes||[]).find(x=>String(x.name).startsWith('runtimes/'+PREFIX));
+    const r=await real.tool('list_runtimes',{}),m=(r.runtimes||[]).find(x=>String(x.name).startsWith('runtimes/'+PREFIX)||x.name===ls.get('mine'));
     if(!m||my!==turn)return;
     rt={s:'starting',step:1,name:m.name,gpu:m.runtimeSpec?.accelerator,t:Date.now(),fake:false,label:'前回のモデル',back:true};paint();
     const v=await real.op('status',{hold:0});if(my!==turn)return;
@@ -790,7 +812,7 @@ function paint(){
     $('bootnote').textContent=n===2&&rest>0&&!rt.fake?'取り寄せは'+mins(rest)+'です。先に下へ書いておけば、準備ができしだい送ります。':'このまま画面を開いて待てます。先に下へ書いておけば、準備ができしだい送ります。';
   }
   /* 下の帯 */
-  const st=$('strip'),tx=$('striptext'),b=$('stripgo');let show=true;b.hidden=false;
+  const st=$('strip'),tx=$('striptext'),b=$('stripgo');let show=true;b.hidden=false;$('striplog').hidden=s!=='error'||rt.fake||rt.kind==='auth';
   if(s==='error'){tx.textContent=rt.err;b.textContent=rt.kind==='auth'?'サインイン':rt.held?'GPUを返す':'もう一度';b.onclick=rt.kind==='auth'?()=>signin(false):rt.held?bye:boot;show=true}
   else if(!empty&&s==='off'){tx.textContent=(S.model==='custom'?'自分で指定したモデル':model(S.model).name)+'は止まっています';b.textContent='起動する';b.onclick=boot}
   else if(!empty&&s==='starting'){const p=rt.step===2&&rt.total?'　'+Math.floor((rt.done||0)/rt.total*100)+'%':'';tx.textContent='準備しています'+p;b.textContent='やめる';b.onclick=bye}
@@ -810,7 +832,7 @@ function facts(){
   $('bye').hidden=!on||rt.s==='ending';
 }
 function sheet(id){close();$(id).hidden=$('veil').hidden=false;$(id).querySelector('button,select,textarea')?.focus({preventScroll:true})}
-function close(){['side','info','set','google','veil'].forEach(i=>$(i).hidden=true)}
+function close(){['side','info','set','google','logs','veil'].forEach(i=>$(i).hidden=true)}
 let tt;function toast(m){let t=$('toast');if(!t){t=el('div');t.id='toast';t.setAttribute('role','status');t.style.cssText='position:fixed;left:16px;right:16px;top:calc(66px + env(safe-area-inset-top,0px));pointer-events:none;margin:auto;width:fit-content;max-width:calc(100% - 32px);background:var(--ink);color:var(--bg);padding:11px 18px;border-radius:18px;font-size:14px;z-index:9';document.body.append(t)}t.textContent=m;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,4500)}
 function names(){
   const box=$('list');box.textContent='';chats.sort((a,b)=>b.at-a.at);
@@ -849,7 +871,7 @@ async function hello(){
   catch(e){e=explain(e);rt={s:'error',err:e.message,kind:e.kind};paint()}}
 $('client').onchange=e=>{S.client=e.target.value.trim();saveS()};
 $('copyhere').onclick=()=>navigator.clipboard.writeText(here).then(()=>toast('コピーしました'),()=>toast('長押しで選んでコピーしてください'));
-$('opengoogle').onclick=google;$('closegoogle').onclick=close;
+$('ver').textContent='版 '+VER;$('opengoogle').onclick=google;$('closelogs').onclick=close;$('copylog').onclick=e=>copylog(e.currentTarget);$('striplog').onclick=e=>copylog(e.currentTarget);$('closegoogle').onclick=close;
 $('signin').onclick=()=>{S.client=$('client').value.trim();saveS();if(!/^[\w-]+\.apps\.googleusercontent\.com$/.test(S.client)){toast('クライアントIDを入れてください');$('client').focus();return}signin(false,'colab')};
 $('signout').onclick=()=>{if(rt.held||!['off','error'].includes(rt.s)&&!rt.fake){toast('先にGPUを返してください');return}
   const v=tok?.v;forget();ls.set('signed',false);S.mode='sample';saveS();rt={s:'off'};if(v)fetch(REVOKE,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:v})}).catch(()=>{});cur=null;draw();paint();close();toast('サインアウトしました')};
