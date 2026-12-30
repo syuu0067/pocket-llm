@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-QbYHBFRsRhic6VjAuag+VNbBVqiWWvG7trh1M9aWVl8='; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-LZYrTbAlEhHwtNN6SJmg7I7IIWRX9u0iZVGOGZ0Ptvc='; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -152,6 +152,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
 </nav>
 <section class="sheet" id="info" hidden role="dialog" aria-label="モデルの状態">
   <h2 id="infoname"></h2><dl id="facts"></dl>
+  <button class="big sub" id="speed" hidden>速さを測って、速いほうにする</button>
   <div id="swaps"></div>
   <button class="big" id="bye">終わる（GPUを返す）</button>
   <button class="big sub" id="closeinfo">会話に戻る</button>
@@ -161,6 +162,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
   <label class="fl">モデルへの指示<textarea class="f" id="sys" rows="4" placeholder="例：くだけた口調で、短く答えて"></textarea></label>
   <label class="fl">さわらないとき、GPUを返すまで<select id="idle"><option value="5">5分</option><option value="10">10分</option><option value="15">15分</option><option value="30">30分</option><option value="60">60分</option></select></label>
   <label class="fl">つなぐ先<select id="mode"><option value="sample">見本</option><option value="colab">Google Colab</option></select></label>
+  <label class="fl">返事の先読み（速くする仕組み）<select id="spec"><option value="">おまかせ</option><option value="0">使わない</option></select></label>
   <button class="big sub" id="copylog">記録をコピー</button>
   <button class="big sub" id="opengoogle">Googleとの接続</button>
   <button class="big sub" id="closeset">閉じる</button>
@@ -226,7 +228,7 @@ def pick(w, gb):
     q, c = ("Q8_0", 65536) if gb >= 35 else ("UD-Q4_K_XL", 32768) if gb >= 20 else ("UD-IQ3_XXS", 8192)
     return (FREE if w["model"] == "free" else QWEN), q, c, []
 
-def files(repo, q):
+def files(repo, q, head=False):
     from huggingface_hub import HfApi
     hit = re.compile(r"(^|[-_./])" + re.escape(q) + r"(?=[-./])", re.I)
     skip = re.compile(r"(^|/)(mmproj|mtp|engram|imatrix|patch)|[-_.]mtp(?=[-.])", re.I)
@@ -242,6 +244,10 @@ def files(repo, q):
         raise Oops(f"{q} という種類が見つかりません")
     base = lambda n: re.sub(r"-\d{5}-of-\d{5}", "", n)
     one = min({base(n) for n, _ in got}, key=lambda n: (len(n), n))
+    if head:                                          # 先読みの部分つきの同じ圧縮があれば、そちらにする
+        size = sum(n for f, n in got if base(f) == one); stem = one[:-5].lower()
+        more = [(s.rfilename, s.size or 0) for s in sib if base(s.rfilename).lower() in (stem + "-mtp.gguf", stem + "_mtp.gguf")]
+        if more and size * .98 < sum(n for _, n in more) < size + 2.5e9: return sorted(more)
     return sorted(x for x in got if base(x[0]) == one)
 
 def engine():
@@ -318,7 +324,36 @@ def fetch(repo, fs):
     say(done=total, total=total)
     return f"{d}/{fs[0][0]}"
 
-def start(exe, gguf, ctx, extra):
+def has_head(gguf):
+    """次の言葉を先読みする部分（MTP）が、モデルのファイルに入っているか"""
+    with open(gguf, "rb") as f: b = f.read(48_000_000)
+    m = re.search(rb"\.nextn_predict_layers\x04\0\0\0(....)", b, re.S)
+    return bool(m and int.from_bytes(m.group(1), "little") > 0 and b".nextn." in b[m.end():])
+
+def plans(w, gguf, extra):
+    """速い順の起動のしかた。合わなければ次へ落とす"""
+    if w["model"] == "flash": return [(0, extra)]
+    n = int(w.get("spec", 2)) if has_head(gguf) else 0
+    st["head"] = has_head(gguf)
+    look = ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(n)]
+    small = ["-ngl", "999", "-ctk", "q8_0", "-ctv", "q8_0"] if w["model"] != "custom" else []    # 会話を覚える場所を半分ほどにして、全部をGPUに載せる
+    return ([(n, [*small, *look, *extra])] if n else []) + ([(0, [*small, *extra])] if small else []) + [(0, extra)]
+
+box = {}                                              # 実行エンジンの場所など。測り直しのときにも使う
+def start(exe, gguf, ctx, extra, w):
+    box.update(exe=exe, gguf=gguf, ctx=ctx, extra=extra, w=w)
+    todo = plans(w, gguf, extra)
+    for i, (n, more) in enumerate(todo):
+        try: launch(exe, gguf, ctx, more)
+        except Oops as e:
+            print("plan failed", more, str(e)[-200:], flush=True)
+            if i == len(todo) - 1: raise
+            continue
+        m = re.findall(r"offloaded (\d+)/(\d+) layers", open(ROOT + "/llm.log", errors="replace").read())
+        st.update(spec=n, plan=i, layers="/".join(m[0]) if m else ""); hits.update(n=0, ok=0); return
+
+hits = {"n": 0, "ok": 0}
+def launch(exe, gguf, ctx, extra):
     global llm, url
     if llm and llm.poll() is None:
         llm.terminate(); llm.wait()
@@ -354,7 +389,9 @@ def setup(w):
     try:
         say(stage="gpu", msg="", done=0, total=0, model=w["model"], times={})
         if llm and llm.poll() is None: llm.terminate(); llm.wait()      # 切り替えのとき。前のモデルをGPUから降ろす
-        box = {}
+        box.clear(); st.update(bench=None, why="")
+        for g in list(gens.values()):
+            if g.get("go"): g["stop"] = True          # 書きかけは止める。順番待ちは、新しいモデルが答える
         def eng():
             try: box["exe"] = engine()
             except Exception as e: box["err"] = f"実行エンジンを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）"
@@ -362,7 +399,7 @@ def setup(w):
         t = threading.Thread(target=eng, daemon=True); t.start()          # モデルを探すのと同時に始める
         name, gb = gpu(); say(gpu=name, gb=round(gb))
         repo, q, ctx, extra = pick(w, gb)
-        fs = files(repo, q)
+        fs = files(repo, q, w["model"] in ("qwen", "free") and w.get("spec", 2))
         times = st["times"]; times["look"] = round(time.time() - t0, 1); st["env"] = tools_here()
         say(stage="download", total=sum(n for _, n in fs))
         gguf = fetch(repo, fs); t1 = time.time()
@@ -370,7 +407,7 @@ def setup(w):
         t.join(); times.update(engine=box["sec"], extra=round(time.time() - t1, 1)); t1 = time.time()
         if "err" in box: raise Oops(box["err"])
         say(stage="load")
-        start(box["exe"], gguf, ctx, extra)
+        start(box["exe"], gguf, ctx, extra, w)
         try: caps = json.loads(urllib.request.urlopen(url + "/props", timeout=10).read()).get("chat_template_caps") or {}
         except (OSError, ValueError): caps = {}
         times.update(load=round(time.time() - t1, 1), total=round(time.time() - t0, 1)); print("times", json.dumps(times), st["env"], flush=True)
@@ -379,6 +416,47 @@ def setup(w):
         say(stage="error", msg=str(e))
     except Exception as e:
         say(stage="error", msg=f"{type(e).__name__}: {e}"[:300])
+
+def ask_speed():
+    """決まった質問に答えさせて、速さを測る"""
+    b = dict(messages=[{"role": "user", "content": "夕方の海辺を散歩する人の様子を、400字くらいの日本語で書いてください。"}], max_tokens=220, temperature=.7, top_k=20, top_p=.8,
+             chat_template_kwargs={"enable_thinking": False}, cache_prompt=False)
+    r = json.loads(urllib.request.urlopen(urllib.request.Request(url + "/v1/chat/completions", json.dumps(b).encode(), {"Content-Type": "application/json"}), timeout=300).read())
+    t = r.get("timings") or {}
+    return round(float(t.get("predicted_per_second") or 0), 1), round(t.get("draft_n_accepted", 0) / t["draft_n"], 2) if t.get("draft_n") else 0
+
+def retune(depths):
+    """読み込み直す。いくつか試すときは測って、いちばん速いものを残す"""
+    w = box.get("w") or want
+    try:
+        say(stage="tune", msg="")
+        if "exe" not in box:                          # 前の版から引き継いだモデル。ファイルの場所は動いているものから知る
+            a = open(f"/proc/{llm.pid}/cmdline", "rb").read().decode(errors="replace").split("\0")
+            box.update(exe=engine(), gguf=a[a.index("-m") + 1], ctx=int(a[a.index("-c") + 1]), extra=pick(want, st["gb"])[3], w=want)
+        got = []
+        for d in depths:
+            w = {**want, "spec": d}; start(box["exe"], box["gguf"], box["ctx"], box["extra"], w)
+            if len(depths) > 1 and not any(x[0] == st["spec"] for x in got): say(msg=f"{len(got) + 1}つめを測っています"); got.append((st["spec"], *ask_speed()))
+        if got:
+            best = max(got, key=lambda x: x[1])[0]; st["bench"] = got; print("bench", got, flush=True)
+            if best != st["spec"]: start(box["exe"], box["gguf"], box["ctx"], box["extra"], {**want, "spec": best})
+        want["spec"] = st["spec"]; say(stage="ready", msg="")
+    except Exception as e: say(stage="error", msg=str(e)[:300])
+
+todo = []
+def worker():
+    """返事は1つずつ、送られた順に書く。アプリが閉じていても続ける"""
+    while True:
+        with cv:
+            while not (todo and st["stage"] in ("ready", "tune") or st["stage"] == "ready" and any(not g["go"] and not g["done"] for g in gens.values())): cv.wait(1)
+            job = todo.pop(0) if todo else None
+            g = None if job else next(g for g in gens.values() if not g["go"] and not g["done"])
+            if g: g.update(go=True, t=time.time(), ctx=st.get("ctx", 8192)); cv.notify_all()
+        if job: retune(job); continue
+        run(g, *g.pop("args"))
+        t = g.get("tm") or {}; hits["n"] += t.get("draft_n", 0); hits["ok"] += t.get("draft_n_accepted", 0)
+        if st.get("spec") and hits["n"] >= 150 and hits["ok"] < hits["n"] * .2 and st["stage"] == "ready":     # 外れてばかりの先読みは、かえって遅い
+            st["why"] = "先読みが当たらないので、使わない形に直しました"; retune([0])
 
 # ---- モデルが使う道具。検索と、公開ページを読むことだけができる ----
 DDG, WIKI = "https://html.duckduckgo.com/html/", "https://ja.wikipedia.org"
@@ -853,30 +931,50 @@ def run(g, msgs, think, web, links, day):
         dead = llm is None or llm.poll() is not None
         print("run", type(e).__name__, e, flush=True)
         g["err"] = "モデルが止まりました" if dead else f"途中で切れました（{type(e).__name__}）"
-        if dead: say(stage="error", msg="モデルが止まりました")
+        if dead and st["stage"] == "ready": say(stage="error", msg="モデルが止まりました")
     finally:
         cited = {int(n) for n in re.findall(r"\[(\d+)\]", g["text"])}
         g["src"] = [x for x in g["refs"] if x["n"] in cited or x["n"] in g["read"]] or g["refs"][:3]
         with cv:
             g["act"] = ""; g["done"] = True; cv.notify_all()
 
-def view(b):
-    g = gens.get(b["id"])
-    if not g: return {"gone": True}
-    frm, end = b.get("from", 0), time.time() + min(b.get("hold", 10), 60)
+def doing(g):
+    if g["go"] or g["done"]: return g["act"]
+    return "モデルの準備を待っています" if st["stage"] != "ready" else "前の返事が終わるのを待っています" if any(o["go"] and not o["done"] for o in gens.values()) else ""
+
+def peek(g, frm):
+    tm = g.get("tm") or {}; n = int(tm.get("predicted_n") or 0); d = tm.get("draft_n") or 0
+    tps = round(float(tm.get("predicted_per_second") or 0), 1) if n >= 5 else 0
+    t = g["text"]
+    if not g["done"] and g["tools"]:
+        i = min([x for x in (t.find("<tool_call", frm), t.find("<function=", frm)) if x >= 0], default=-1); j = t.rfind("<")
+        t = t[:i] if i >= 0 else t[:j] if j >= frm and len(t) - j < 12 else t
+    v = {"text": t[frm:], "at": max(frm, len(t)), "think": g["think"], "done": g["done"], "err": g["err"], "act": doing(g), "tps": tps, "n": n}
+    if g["done"]:
+        v.update(cut=g["cut"], warn=g["warn"], used=g["tried"], src=[] if g["err"] else g["src"], sp=round(tm.get("draft_n_accepted", 0) / d, 2) if d else 0,
+                 how=f"待ち{round(g['first'] - g['t'], 1) if g['first'] else '-'}秒 読んだ{tm.get('prompt_n')} 覚えていた{tm.get('cache_n')} 読む速さ{round(tm.get('prompt_per_second') or 0)} 先読み{tm.get('draft_n_accepted', 0)}/{d}")
+    return v
+
+def sync(b):
+    """新しい質問を受け取り、書きかけの返事の続きをまとめて返す"""
+    for x in b.get("new") or []:
+        with cv:
+            if x["id"] in gens: continue              # 同じ番号の送り直しは二重に作らない
+            gens[x["id"]] = dict(text="", think=0, first=None, done=False, err="", cut=False, stop=False, go=False, tools=[], refs=[], src=[], warn=[], read=set(), may=set(),
+                                 tried=0, hits=0, shut=False, why="", act="", list={}, code=False, t=time.time(), ctx=8192,
+                                 args=(x["messages"], bool(x.get("think")), bool(x.get("web")), x.get("links") or [], str(x.get("day") or "")))
+            for k in [k for k, g in gens.items() if g["done"]][:max(0, len(gens) - 40)]: gens.pop(k)
+            cv.notify_all()
+    ids, acts, end = b.get("ids") or {}, b.get("acts") or {}, time.time() + min(b.get("hold", 0), 60)
+    def news():
+        if not ids or st["stage"] in ("off", "error"): return True
+        for k, frm in ids.items():
+            g = gens.get(k)
+            if not g or g["done"] or k in acts and acts[k] != doing(g): return True
+            if "early" in b and not frm and g["first"] and time.time() - g["first"] > b["early"]: return True
     with cv:
-        while not g["done"] and time.time() < end:
-            if "act" in b and b["act"] != g["act"]: break
-            if "early" in b and g["first"] and time.time() - g["first"] > b["early"]: break
-            cv.wait(.1)
-        tm = g.get("tm") or {}; n = int(tm.get("predicted_n") or 0)
-        tps = round(float(tm.get("predicted_per_second") or 0), 1) if n >= 5 else 0
-        t = g["text"]
-        if not g["done"] and g["tools"]:
-            i = min([x for x in (t.find("<tool_call", frm), t.find("<function=", frm)) if x >= 0], default=-1); j = t.rfind("<")
-            t = t[:i] if i >= 0 else t[:j] if j >= frm and len(t) - j < 12 else t
-        return {"kit": 2, "text": t[frm:], "at": len(t), "think": g["think"], "done": g["done"], "err": g["err"],
-                "cut": g["cut"], "tps": tps, "n": n, "act": g["act"], "warn": g["warn"], "used": g["tried"], "src": g["src"] if g["done"] and not g["err"] else []}
+        while not news() and time.time() < end: cv.wait(.1)
+        return {"stage": st["stage"], "msg": st["msg"], "spec": st.get("spec", 0), "why": st.get("why", ""), "r": {k: peek(gens[k], frm) if k in gens else {"gone": True} for k, frm in ids.items()}}
 
 def leave():
     """GPUを返す。返せなくてもモデルは止める"""
@@ -889,6 +987,7 @@ def leave():
     except Exception as e:
         print("unassign:", type(e).__name__, e, flush=True)
 
+BUSY = ("gpu", "download", "load", "tune")
 def ops(op, b):
     global want, idle, touched
     if op != "status": touched = time.time()
@@ -897,7 +996,7 @@ def ops(op, b):
         idle = b.get("idle", idle)
         with cv:
             go = b["want"] != want or st["stage"] in ("idle", "error")
-            if go and st["stage"] in ("gpu", "download", "load"): return {**st, "busy": True}
+            if go and st["stage"] in BUSY: return {**st, "busy": True}
             if go: want = b["want"]; st["stage"] = "gpu"
         if go: threading.Thread(target=setup, args=(want,), daemon=True).start()
         return st
@@ -905,22 +1004,17 @@ def ops(op, b):
         end = time.time() + min(b.get("hold", 0), 60)
         with cv:
             # final のときは、準備が終わるまで返事をしない。問い合わせの回数を使い切って、終わりに気づくのが遅れないように
-            while (st["stage"] in ("gpu", "download", "load") if b.get("final") else st["stage"] == b.get("stage")) and time.time() < end: cv.wait(.5)
+            while (st["stage"] in BUSY if b.get("final") else st["stage"] == b.get("stage")) and time.time() < end: cv.wait(.5)
             return {**st, "want": want, "age": time.time() - st["since"]}
-    if op == "send":
-        with cv:
-            if b["id"] not in gens:                     # 同じ番号の送り直しは二重に作らない
-                if st["stage"] != "ready": return {"err": "モデルの準備ができていません", "done": True, "text": "", "at": 0}
-                for g in gens.values(): g["stop"] = True
-                g = dict(text="", think=0, n=0, t0=None, t1=0, first=None, done=False, err="", cut=False, stop=False, tools=[], refs=[], src=[], warn=[],
-                         read=set(), may=set(), tried=0, hits=0, shut=False, why="", act="", list={}, code=False, t=time.time(), ctx=st.get("ctx", 8192))
-                gens[b["id"]] = g
-                while len(gens) > 8: gens.pop(next(iter(gens)))
-                threading.Thread(target=run, args=(g, b["messages"], bool(b.get("think")), bool(b.get("web")), b.get("links") or [], str(b.get("day") or "")), daemon=True).start()
-        return view(b)
-    if op == "poll": return view(b)
+    if op == "sync": return sync(b)
+    if op == "tune":
+        if st["stage"] != "ready" or any(not g["done"] for g in gens.values()): return {**st, "busy": True}
+        todo.append(b["depths"]); say(stage="tune"); return st
     if op == "stop":
-        if b["id"] in gens: gens[b["id"]]["stop"] = True
+        g = gens.get(b["id"])
+        if g:
+            g["stop"] = True
+            if not g["go"]: g["done"] = True
         return {"ok": True}
     if op == "log":
         t = lambda f: open(f"{ROOT}/{f}", errors="replace").read()[-1500:] if os.path.exists(f"{ROOT}/{f}") else ""
@@ -965,6 +1059,9 @@ def adopt(mins):
     for p in olds: os.kill(p, signal.SIGKILL)
     llm, url, want, idle = Kept(model[0][0]), at, was["want"], mins
     st.update({k: v for k, v in was.items() if k not in ("want", "age", "ver")}); st.setdefault("times", {})
+    if "spec" not in was:                             # 先読みを知らない版が起動したモデル。使えるなら、読み込み直して速くする
+        f = next((a for a in model[0][1] if a.endswith(".gguf")), "")
+        if f and want["model"] != "flash" and int(want.get("spec", 2)) and has_head(f): threading.Thread(target=retune, args=([int(want.get("spec", 2))],), daemon=True).start()
     shelf({label(want): [[a, os.path.getsize(a)] for a in model[0][1] if a.endswith(".gguf")][:1]} if "have" not in was else None)
 
 class H(BaseHTTPRequestHandler):
@@ -979,7 +1076,7 @@ def guard():
     global touched
     while st["stage"] != "off":
         time.sleep(2)
-        busy = st["stage"] in ("gpu", "download", "load") or any(not g["done"] for g in gens.values())
+        busy = st["stage"] in BUSY or bool(todo) or any(not g["done"] for g in gens.values())
         if busy: touched = time.time()
         elif time.time() - touched > idle * 60: leave()
 
@@ -992,6 +1089,7 @@ if __name__ == "__main__":
             if i == 49: raise
             time.sleep(.1)
     threading.Thread(target=guard, daemon=True).start()
+    threading.Thread(target=worker, daemon=True).start()
     srv.serve_forever()
 </script>
 <script>
@@ -1008,7 +1106,7 @@ const GPUS={T4:{gb:16,u:1.2,t:'約1.2'},L4:{gb:24,u:1.9,t:'約1.9'},A100:{gb:80,
 const model=id=>MODELS.find(m=>m.id===id)||MODELS[0];
 
 /* ---- 覚えておくもの ---- */
-let S={model:'qwen',gpu:'auto',repo:'',quant:'',sys:'',idle:15,mode:'sample',think:false,web:false,light:false,client:''};
+let S={model:'qwen',gpu:'auto',repo:'',quant:'',sys:'',idle:15,mode:'sample',think:false,web:false,light:false,nospec:false,spec:{},client:''};
 let chats=[],cur=null,store=null,saved=new Map();
 const ls={get(k){try{return JSON.parse(localStorage.getItem('pl.'+k))}catch{return null}},set(k,v){try{localStorage.setItem('pl.'+k,JSON.stringify(v))}catch{}}};
 Object.assign(S,ls.get('settings')||{});
@@ -1025,7 +1123,7 @@ async function put(id,data){               // 1つの書類につき1回ずつ�
 }
 const live=()=>S.mode==='colab';
 const saveC=async c=>{if(c.demo)return;c.at=Date.now();
-  let msgs=c.msgs.map(({role,content,note,tps,n,src})=>({role,content,...(src?{src}:{}),...(note?{note}:{}),...(tps?{tps,n}:{})}));
+  let msgs=c.msgs.map(({role,content,note,tps,n,src,sp})=>({role,content,...(src?{src}:{}),...(note?{note}:{}),...(tps?{tps,n,...(sp?{sp}:{})}:{})}));
   while(JSON.stringify(msgs).length>80000&&msgs.length>2)msgs=msgs.slice(2);   // 1つの書類の上限におさめる
   return put(c.id,{kind:'chat',title:c.title,at:c.at,msgs})};
 const idb=()=>new Promise((ok,no)=>{const q=indexedDB.open('pocket-llm',1);q.onupgradeneeded=()=>q.result.createObjectStore('docs');q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)});
@@ -1041,7 +1139,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30f',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30g',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -1099,13 +1197,20 @@ function explain(e){
   if(['server_unavailable','upstream_error'].includes(c)||/DEADLINE|UNAVAILABLE/i.test(m))return new Err('Colabから返事がありません','net');
   return new Err('うまくいきませんでした（'+(m||c||'').slice(0,160)+'）','other');
 }
+/* 画面を離れると、iPhoneは通信を止める。戻ったら、止まった問い合わせはすぐ捨てて聞き直す */
+let hid=0,turnS=(ls.get('sess')||0)%3;const flights=new Set(),seen=async()=>{while(document.hidden)await sleep(300)};
+const sess=()=>'chat'+(turnS||'');                    // 捨てた問い合わせの終わりを待たないように、Colabの中の窓口を替える
+ls.set('sess',turnS+1);
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){hid=Date.now();return}
+  if(Date.now()-hid>3000){let k=0;for(const f of flights)if(f.poll){f.cut=true;f.c.abort();k++}if(k){turnS=(turnS+1)%3;ls.set('sess',turnS+1)}for(const g of jobs.values())g.jump=true}});
 const real={
-  async tool(t,input){
+  async tool(t,input,poll){
     if(left()<=0)throw new Err('Googleへのサインインが切れました','auth');
-    const c=new AbortController(),k=setTimeout(()=>c.abort(),t==='create_runtime'?280000:100000),t0=Date.now();let R,x;
+    const c=new AbortController(),k=setTimeout(()=>c.abort(),t==='create_runtime'?280000:100000),t0=Date.now(),me={c,poll};flights.add(me);let R,x;
     try{R=await fetch(MCP,{method:'POST',signal:c.signal,cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',headers:{Authorization:'Bearer '+tok.v,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
         body:JSON.stringify({jsonrpc:'2.0',id:uid(),method:'tools/call',params:{name:t,arguments:input}})});x=await R.text()}
-    catch(e){jot(t,'通信できず',e.name,e.message,Date.now()-t0+'ms');throw new Err('Googleから返事がありません。通信を確かめてください','net')}finally{clearTimeout(k)}
+    catch(e){const er=new Err('Googleから返事がありません。通信を確かめてください','net');er.away=me.cut||hid>=t0;jot(t,er.away?'画面を離れて中断':'通信できず',e.name,e.message,Date.now()-t0+'ms');throw er}finally{clearTimeout(k);flights.delete(me)}
     let j=null;try{j=JSON.parse(x)}catch{for(const l of x.split('\n'))if(l.startsWith('data:'))try{const v=JSON.parse(l.slice(5));if(v.result||v.error)j=v}catch{}}
     const said=(j?.result?.content||[]).map(v=>v.text||'').join('\n');
     jot(t,R.status,Date.now()-t0+'ms',!R.ok||!j||j.error||j.result?.isError?'失敗 '+(j?.error?.message||said||x.slice(0,300)):t==='list_runtime_specs'?JSON.stringify((j.result.structuredContent?.runtimeSpecs||[]).map(v=>[v.key?.accelerator,v.key?.shape,v.eligible])):'');
@@ -1116,18 +1221,18 @@ const real={
     try{return JSON.parse(said)}catch{return{}}
   },
   py:o=>`json.loads(${JSON.stringify(JSON.stringify(o)).replace(/[\ud800-\udfff]+/g,s=>[...s].map(c=>c.length>1?c:'?').join(''))})`,
-  async exec(sess,code){
+  async exec(sess,code,poll){
     for(let i=0;;i++){await slot();
-      let r;try{r=await this.tool('execute_code',{session:rt.name+'/sessions/'+sess,executionId:uid(),code})}
+      let r;try{r=await this.tool('execute_code',{session:rt.name+'/sessions/'+sess,executionId:uid(),code},poll)}
       catch(e){if(e.kind==='slow'&&i<3){await sleep(8000*(i+1)+Math.random()*2000);continue}throw e}
       if(r.executionError)jot('中のエラー',r.executionError.name,r.executionError.value,String(r.executionError.traceback||'').slice(-400));
       if(r.executionError){const n=r.executionError.name||'';throw new Err(n==='URLError'||n==='ConnectionRefusedError'?'モデルとの接続が切れました':'Colabの中でエラーが出ました（'+n+' '+String(r.executionError.value||'').slice(0,120)+'）',n==='URLError'?'gone':'other')}
       const line=String(r.stdout||'').trim().split('\n').pop();
       try{return JSON.parse(line)}catch{jot('読めない返事',String(r.stdout||'').slice(-200),String(r.stderr||'').slice(-300));throw new Err('Colabの返事を読めませんでした','net')}}
   },
-  op(op,b,sess='chat'){return this.exec(sess,`import json,urllib.request as u
-print(u.urlopen(u.Request("http://127.0.0.1:47111/${op}",json.dumps(${this.py(b)}).encode()),timeout=90).read().decode())`)},
-  begin(b){return this.exec('chat',`import json,os,subprocess,sys,time,urllib.request as u
+  op(op,b,to){return this.exec(to||sess(),`import json,urllib.request as u
+print(u.urlopen(u.Request("http://127.0.0.1:47111/${op}",json.dumps(${this.py(b)}).encode()),timeout=90).read().decode())`,!to)},
+  begin(b){return this.exec('ctl',`import json,os,subprocess,sys,time,urllib.request as u
 os.makedirs("/content/phone_llm",exist_ok=True)
 open("/content/phone_llm/agent.py","w").write(${this.py($('agent').textContent)})
 def ask():
@@ -1139,6 +1244,9 @@ except OSError:
         time.sleep(.25)
         try: r=ask();break
         except OSError: r='{"stage":"error","msg":"係のプログラムが動きません"}'
+for i in range(16):
+    if json.loads(r).get("stage")!="gpu": break
+    time.sleep(.25); r=u.urlopen(u.Request("http://127.0.0.1:47111/status",b"{}"),timeout=20).read().decode()
 print(r)`)},
   renew(mins){return this.exec('ctl',`import json,os,subprocess,sys,time,urllib.request as u
 p="/content/phone_llm/agent-${VER}.py"
@@ -1163,6 +1271,8 @@ const fake={t0:0,gens:{},want:null,
   async begin(b){this.want=b.want;this.t0=Date.now();await sleep(400);return this.stat()},
   async op(op,b){
     if(op==='status'){await sleep(700);return{...this.stat(),gpu:'NVIDIA '+rt.gpu,gb:GPUS[rt.gpu].gb}}
+    if(op==='sync'){const r={};let hold=b.hold||0;for(const x of b.new||[])r[x.id]=await this.op('send',{...x,hold,act:b.acts?.[x.id]});
+      for(const k in b.ids||{})if(!r[k])r[k]=await this.op('poll',{id:k,from:b.ids[k],hold,act:b.acts?.[k]});return{stage:'ready',r}}
     if(op==='send'){const q=b.messages[b.messages.length-1].content;
       this.gens[b.id]={t:Date.now()+(b.think?2600:700)+(b.web?2200:0),s:b.web?Date.now()+2200:0,think:b.think,src:b.web?[{n:1,title:'見本の出典（検索はしていません）',url:'https://example.com/'}]:null,text:(b.web?'検索をオンにすると、調べた内容にこう番号が付きます。[1]\n\n':'')+(/コード|プログラム|Python/i.test(q)
         ?'これは見本の返事です。コードはこう表示されます。\n\n```python\ndef hello(name):\n    return f"こんにちは、{name}さん"\n\nprint(hello("Colab"))\n```\n\n右上の「コピー」で中身を写せます。'
@@ -1179,56 +1289,65 @@ const line=()=>rt.fake?fake:real;
 /* ---- GPUとモデルの状態 ---- */
 let rt={s:'off'},specs=null,turn=0;
 const set=o=>{Object.assign(rt,o);paint()};
-const wantOf=id=>({model:id,...(id==='custom'?{repo:S.repo,quant:S.quant}:S.light&&(id==='qwen'||id==='free')?{light:true}:{})}),nameOf=w=>w.model==='custom'?String(w.repo).split('/')[1]:model(w.model).name+(w.light?'（軽い）':'');
+const wantOf=id=>{const w={model:id,...(id==='custom'?{repo:S.repo,quant:S.quant}:S.light&&(id==='qwen'||id==='free')?{light:true}:{})},n=S.nospec?0:S.spec[shelfOf(w)];return n==null?w:{...w,spec:n}},nameOf=w=>w.model==='custom'?String(w.repo).split('/')[1]:model(w.model).name+(w.light?'（軽い）':'');
 const order=()=>S.gpu==='auto'?model(S.model).gpus:[S.gpu];
 function specFor(g){
   const any=(specs||[]).some(x=>x.eligible===true),k=(specs||[]).filter(x=>x.key?.accelerator===g&&(any?x.eligible===true:x.eligible!==false)).map(x=>x.key);
   const p=g==='T4'?'SHAPE_STANDARD':'SHAPE_HIGHMEM';return k.find(x=>x.shape===p)||k[0]}
-async function boot(){
+async function boot(b){                      // b は、前に始めて途中で画面が閉じた起動の続き
+  if(!b?.requestId)b=null;
   if(S.model==='custom'&&(!/^[\w.-]+\/[\w.-]+$/.test(S.repo)||!/^[\w.-]+$/.test(S.quant))){$('repo').focus();toast('置き場所と圧縮の種類を入れてください');return}
-  if(live()&&left()<25){signin(left()>0||ls.get('signed'),'boot');return}         // 起動の途中で切れないように、先につなぎ直す
-  const my=++turn,want=wantOf(S.model),t0=Date.now();
-  rt={s:'starting',step:0,model:S.model,label:nameOf(want),t0,fake:!live(),t:Date.now(),want};paint();
+  if(live()&&!b&&left()<25){signin(left()>0||ls.get('signed'),'boot');return}         // 起動の途中で切れないように、先につなぎ直す
+  const my=++turn,want=b?b.want:wantOf(S.model),t0=b?b.t0:Date.now();
+  rt={s:'starting',step:0,model:want.model,label:nameOf(want),t0,fake:!live(),t:Date.now(),want};paint();
   const L=line(),ok=()=>my===turn;
   try{
-    specs=(await L.tool('list_runtime_specs',{})).runtimeSpecs||[];if(!ok())return;
-    const gs=order().filter(specFor);
-    if(!gs.length)throw new Err((S.gpu==='auto'?'このモデルに合うGPU（'+order().join('、')+'）':S.gpu)+'を、いまのプランでは選べません','full');
+    let list;
+    if(b)list=[b];else{
+      specs=(await L.tool('list_runtime_specs',{})).runtimeSpecs||[];if(!ok())return;
+      list=order().filter(specFor).map(g=>({g,key:specFor(g),id:PREFIX+uid().slice(0,8),requestId:uid(),want,t0}));
+      if(!list.length)throw new Err((S.gpu==='auto'?'このモデルに合うGPU（'+order().join('、')+'）':S.gpu)+'を、いまのプランでは選べません','full')}
     let last;
-    for(const g of gs){
-      const key=specFor(g),id=PREFIX+uid().slice(0,8),requestId=uid();set({gpu:g,name:'runtimes/'+id});
-      try{let r;for(let i=0;;i++){try{r=await L.tool('create_runtime',{requestId,runtimeId:id,runtime:{runtimeSpec:key}});break}
-          catch(e){if(e.kind!=='net'||i>3)throw e;if(!ok())break}}         // 同じ番号なので、二重には借りない
-        if(!ok()){drop(L,r?.name||'runtimes/'+id);return}
+    for(const x of list){
+      set({gpu:x.g,name:'runtimes/'+x.id});if(!rt.fake)ls.set('boot',{...x,at:Date.now()});
+      try{let r;
+        if(b)r=((await L.tool('list_runtimes',{})).runtimes||[]).find(y=>y.name==='runtimes/'+x.id);
+        for(let i=0;!r;i++){try{r=await L.tool('create_runtime',{requestId:x.requestId,runtimeId:x.id,runtime:{runtimeSpec:x.key}});break}
+          catch(e){if(e.kind!=='net'||i>3)throw e;if(!ok())break;if(e.away){await seen();i--}}}         // 同じ番号なので、二重には借りない
+        if(!ok()){drop(L,r?.name||'runtimes/'+x.id);return}
         set({name:r.name||rt.name,t:Date.now(),step:1,borrow:(Date.now()-t0)/1000});if(!rt.fake)ls.set('mine',rt.name);last=null;break}
-      catch(e){last=e;if(e.kind!=='full')drop(L,'runtimes/'+id);if(['net','auth','slow','setup'].includes(e.kind)||!ok())break}}
-    if(last)throw last;
+      catch(e){last=e;if(e.kind!=='full')drop(L,'runtimes/'+x.id);if(['net','auth','slow','setup'].includes(e.kind)||!ok())break}}
+    if(last){ls.set('boot',null);if(b&&last.kind==='full'&&ok())return boot();throw last}
     let v;for(let i=0;;i++){try{v=await L.begin({want,idle:S.idle});break}catch(e){          // 借りた直後は、まだつながらないことがある
-      if(!ok())return;if(i>4||!['gone','net','slow'].includes(e.kind))throw e;await sleep(4000+3000*i)}}
-    set({reach:(Date.now()-rt.t)/1000});await follow(L,v,my);
-  }catch(e){if(!ok())return;if(e.kind==='gone'&&rt.step>0&&!rt.fake){drop(L,rt.name);e=new Err('GPUとの接続が切れたため、GPUを返しました。もう一度起動してください','lost');rt.step=0}if(ok())fail(e)}
+      if(!ok())return;if(e.away){await seen();i--;continue}if(i>4||!['gone','net','slow'].includes(e.kind))throw e;await sleep(4000+3000*i)}}
+    set({reach:(Date.now()-rt.t)/1000,up:true});ls.set('boot',null);flush();
+    await follow(L,v,my);
+  }catch(e){if(!ok())return;ls.set('boot',null);if(e.kind==='gone'&&rt.step>0&&!rt.fake){drop(L,rt.name);e=new Err('GPUとの接続が切れたため、GPUを返しました。もう一度起動してください','lost');rt.step=0}if(ok())fail(e)}
 }
 async function follow(L,v,my){
   let miss=0;
   for(;;){
     if(my!==turn)return;
     if(v.stage==='error')throw new Err(v.msg||'準備できませんでした','agent');
-    if(v.stage==='off')throw new Err('GPUは返却ずみです','gone');
+    if(v.stage==='off')throw new Err('GPUは返却ずみです','gone');if(v.err)throw new Err('このGPUは、前の版のまま動いています。返して、起動し直してください','agent');
     const sp=v.done&&rt.last&&v.done>rt.last.d?(v.done-rt.last.d)/((Date.now()-rt.last.t)/1000):rt.speed;
-    set({step:{gpu:1,download:2,load:3,ready:4}[v.stage]||1,done:v.done,total:v.total,speed:sp,last:{d:v.done||0,t:Date.now()},hw:v.gpu,gb:v.gb,have:v.have||rt.have});
+    set({step:{gpu:1,download:2,load:3,tune:3,ready:4}[v.stage]||1,done:v.done,total:v.total,speed:sp,last:{d:v.done||0,t:Date.now()},hw:v.gpu,gb:v.gb,have:v.have||rt.have});
     if(v.stage==='ready'){
-      if(!rt.fake&&v.ver!==VER&&!rt.renewed){rt.renewed=true;           // 前の版で起動したGPU。モデルは残して、中の係だけを入れ替える
-        try{const w=await L.renew(S.idle);if(my!==turn)return;jot('中の係',w.ver===VER?'入れ替え':'入れ替えできず '+(w.ver||'前の版'));if(w.ver===VER)v={...v,...w}}catch(e){jot('中の係','入れ替えできず',e.message)}
-        set({have:v.have||rt.have})}
+      if(!rt.fake&&v.ver!==VER&&!(ls.get('open')||[]).length){   // 前の版で起動したGPU。モデルは残して、中の係だけを入れ替える
+        let w;for(let i=0;i<2&&w?.ver!==VER;i++){try{w=await L.renew(S.idle)}catch(e){jot('中の係',e.message);if(e.kind!=='net')break}if(my!==turn)return}
+        jot('中の係',w?.ver===VER?'入れ替え':'入れ替えできず '+(w?.ver||'前の版'));if(w?.ver!==VER)throw new Err('このGPUは、前の版のまま動いています。返して、起動し直してください','agent');
+        v=w;if(v.stage!=='ready')continue}
       const x=v.times||{};if(rt.t0){x.all=(Date.now()-rt.t0)/1000;x.borrow=rt.borrow;x.reach=rt.reach;jot('起動の時間',JSON.stringify(x),v.env||'')}
-      set({s:'ready',times:x,t0:0});flush();return}
-    try{v=await L.op('status',{stage:v.stage,final:1,hold:v.stage==='load'?45:v.stage==='gpu'?6:Math.max(16,pace(8))});miss=0}catch(e){if(e.kind!=='net'||++miss>6)throw e;while(document.hidden)await sleep(500);await sleep(3000)}
+      if(v.bench&&rt.testing){S.spec={...S.spec,[shelfOf(rt.want||S)]:v.spec};saveS();toast(benchText(v.bench));jot('速さの測定',JSON.stringify(v.bench))}
+      if(v.why&&v.spec===0){S.spec={...S.spec,[shelfOf(rt.want||S)]:0};saveS()}
+      set({s:'ready',up:true,times:x,t0:0,spec:v.spec,head:v.head,bench:v.bench,layers:v.layers,testing:false,back:false});flush();pump();return}
+    try{v=await L.op('status',{stage:v.stage,final:1,hold:v.stage==='load'?45:v.stage==='gpu'?6:Math.max(16,pace(8))});miss=0}catch(e){if(e.kind!=='net'||!e.away&&++miss>6)throw e;await seen();if(!e.away)await sleep(3000)}
   }
 }
 function fail(e){e=explain(e);jot('停止',e.kind,e.message);const lost=e.kind==='gone';set({s:lost?'off':'error',err:e.message,kind:e.kind,held:!lost&&rt.step>0});if(lost)toast(e.message)}
 async function drop(L,name){for(let i=0;i<3;i++){try{await L.tool('delete_runtime',{name,allowMissing:true});return true}catch(e){if(e.kind==='gone')return true;if(e.kind!=='net'&&e.kind!=='slow')return false;await sleep(2500)}}return false}
 async function bye(){
-  const L=line(),name=rt.name,had=rt.step>0||rt.s==='ready';turn++;close();stopGen(true);
+  const L=line(),name=rt.name,had=rt.step>0||rt.s==='ready';turn++;close();for(const g of [...jobs.values()])stopGen(true,g);ls.set('open',[]);ls.set('boot',null);
   if(!name||!had){rt={s:'off'};paint();return}
   set({s:'ending'});
   if(await drop(L,name)){rt={s:'off'};paint();toast('GPUを返しました')}
@@ -1236,12 +1355,18 @@ async function bye(){
 }
 async function swap(want){                   // GPUは借りたまま、モデルだけを替える
   if(rt.s!=='ready')return;if(!rt.fake&&left()<10){toast('先にサインインし直してください');google();return}
-  stopGen(true);close();const my=++turn,L=line();S.model=want.model;saveS();
+  for(const g of [...jobs.values()])stopGen(true,g);close();const my=++turn,L=line();S.model=want.model;saveS();
   set({s:'starting',step:1,model:want.model,label:nameOf(want),want,done:0,total:0,speed:0,last:null,times:null,t0:Date.now(),borrow:0,reach:0});
   try{await follow(L,await L.begin({want,idle:S.idle}),my)}
   catch(e){if(my===turn)fail(e)}
 }
-const others=()=>MODELS.filter(m=>(GPUS[rt.gpu]?.gb||0)>=(m.id==='flash'?75:0)&&(m.id!=='custom'||S.repo&&S.quant)).map(m=>wantOf(m.id)).filter(w=>JSON.stringify(w)!==JSON.stringify(rt.want));
+async function tune(depths){                  // 先読みの深さを変えて読み込み直す。いくつか渡すと、測って速いものを残す
+  if(rt.s!=='ready'||rt.fake)return;close();const my=++turn,L=line();
+  set({s:'starting',step:3,testing:depths.length>1,times:null,t0:0});
+  try{await L.op('tune',{depths},'ctl');await sleep(300);await follow(L,await L.op('status',{hold:0}),my)}catch(e){if(my===turn)fail(e)}
+}
+const benchText=b=>b.map(([n,t])=>(n?'先読み'+n+'つ':'先読みなし')+' '+t.toFixed(1)+' tok/s').join('、');
+const others=()=>MODELS.filter(m=>(GPUS[rt.gpu]?.gb||0)>=(m.id==='flash'?75:0)&&(m.id!=='custom'||S.repo&&S.quant)).map(m=>wantOf(m.id)).filter(w=>!rt.want||shelfOf(w)!==shelfOf(rt.want));
 const shelfOf=w=>w.model==='custom'?w.repo+'/'+w.quant:w.model+(w.light?'-light':'');
 const span=s=>s>=60?Math.floor(s/60)+'分'+Math.round(s%60)+'秒':s>=10?Math.round(s)+'秒':(+s).toFixed(1)+'秒';
 function spent(x){                            // 測った時間だけを出す
@@ -1252,72 +1377,112 @@ function spent(x){                            // 測った時間だけを出す
   return'起動に'+span(all)+'：'+a.join('、')}
 async function resume(){                     // 前に起動したままのGPUがあれば、つなぎ直す
   if(!live()||rt.s!=='off')return;
-  const my=++turn;
+  const my=++turn,b=ls.get('boot');
+  if(b&&Date.now()-b.at<15*60000)return boot(b);         // GPUを借りる途中で画面が閉じていた
   try{
-    const r=await real.tool('list_runtimes',{}),m=(r.runtimes||[]).find(x=>String(x.name).startsWith('runtimes/'+PREFIX)||x.name===ls.get('mine'));
-    if(!m||my!==turn)return;
+    let r;for(let i=0;;i++){try{r=await real.tool('list_runtimes',{});break}catch(e){if(!e.away||i>5)throw e;await seen()}}
+    const m=(r.runtimes||[]).find(x=>String(x.name).startsWith('runtimes/'+PREFIX)||x.name===ls.get('mine'));
+    if(my!==turn)return;if(!m){                                      // 返事を受け取る前に、GPUが返っていた。次の起動でもう一度聞く
+      const o=ls.get('open')||[];ls.set('open',[]);for(const x of o){const c=chats.find(y=>y.id===x.c);if(c&&c.msgs.length&&lastOf(c).role==='user'){ask(c,true);if(!cur){cur=c;draw();bottom(true)}}}
+      if(cur&&o.length){paint();toast('返事を受け取る前にGPUが返却されました。起動すると、もう一度送ります')}return}
     rt={s:'starting',step:1,name:m.name,gpu:m.runtimeSpec?.accelerator,t:Date.now(),fake:false,label:'前回のモデル',back:true};paint();
-    const v=await real.op('status',{hold:0});if(my!==turn)return;
+    let v;for(let i=0;;i++){try{v=await real.op('status',{hold:0});break}catch(e){if(!e.away||i>5)throw e;await seen()}}
+    if(my!==turn)return;
     if(!v.want){throw new Err('前回のGPUが残っていますが、モデルは動いていません','agent')}
-    set({model:v.want.model,want:v.want,have:v.have,t:Date.now()-(v.age||0)*1000,label:nameOf(v.want)});
-    await follow(real,v,my);
+    set({model:v.want.model,want:v.want,have:v.have,up:v.ver===VER,t:Date.now()-(v.age||0)*1000,label:nameOf(v.want)});
+    if(!cur){const c=chats.find(c=>asks().includes(c.id));if(c){cur=c;draw();paint();bottom(true)}}
+    if(rt.up){reopen();flush()}
+    await follow(real,v,my);if(my===turn&&rt.s==='ready'){reopen();flush()}
   }catch(e){if(my===turn&&rt.s!=='off')fail(e);else if(['none','auth','allow'].includes(e.kind))toast(e.message)}
 }
 
 /* ---- 会話 ---- */
 const chat=()=>{if(!cur){cur={id:uid(),title:'',at:Date.now(),msgs:[],demo:!live()};chats.unshift(cur)}return cur};
-let gen=null;
+const jobs=new Map(),mine=()=>cur?jobs.get(cur.id):null;           // 会話ごとに1つ、書いている途中の返事
+const keep=()=>ls.set('open',[...jobs.values()].filter(g=>g.L===real&&!g.done).map(g=>({id:g.id,c:g.c.id,web:g.web})));   // 画面が閉じても、あとで続きを受け取る
+const lastOf=c=>c.msgs[c.msgs.length-1],asks=()=>ls.get('ask')||[],ask=(c,on)=>ls.set('ask',[...asks().filter(x=>x!==c.id),...(on?[c.id]:[])]);
 function send(text){
   const c=chat();if(!c.title)c.title=text.replace(/\s+/g,' ').slice(0,30);
   c.msgs.push({role:'user',content:text});saveC(c);draw();bottom(true);
-  if(rt.s==='ready')answer(c);else{paint();if(rt.s==='off')toast('モデルを起動すると送ります')}
+  if(rt.up)answer(c);else{ask(c,true);paint();if(rt.s==='off')toast('モデルを起動すると送ります')}
 }
-const flush=()=>{const c=cur;if(c&&c.msgs.length&&c.msgs[c.msgs.length-1].role==='user'&&!gen)answer(c)};
+const flush=()=>{for(const c of [...chats])if(c.msgs.length&&lastOf(c).role==='user'&&!jobs.has(c.id)&&(c===cur||c.demo||asks().includes(c.id)))answer(c)};
+function job(c,g){const m={role:'assistant',content:''};Object.assign(g,{c,m,all:'',from:0,shown:0,done:false,think:0,act:'',due:Date.now()+3000});c.msgs.push(m);jobs.set(c.id,g);keep();draw();paint();type(g)}
 async function answer(c){
-  if(gen||rt.s!=='ready')return;
-  if(!rt.fake&&left()<6&&Date.now()-(ls.get('bounce')||0)>120000){saveC(c).then(()=>signin(true));return}   // 返事の途中で切れないように
-  const L=line(),g=gen={id:uid(),c,all:'',shown:0,done:false,think:0,due:Date.now()+3000,wait:'読んでいます'},m={role:'assistant',content:''};
-  const msgs=[...(S.sys.trim()?[{role:'system',content:S.sys.trim()}]:[]),...c.msgs.map(({role,content})=>({role,content}))];
-  c.msgs.push(m);g.m=m;draw();paint();type(g);
-  let n=0,miss=0,first=true,act='';const web=S.web,day=new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'}),
-    links=[...new Set(c.msgs.flatMap(x=>(x.src||[]).map(y=>y.url)))].slice(-40);
-  g.web=web;if(web)g.wait='検索しています';
-  try{for(;;){
-    const hold=first?25:L===fake?4:pace(n++?9:5),early=L===fake?2.5:soon();g.due=Date.now()+(L===fake?0:jam())+(first?3000:hold*1000+600);let v;
-    try{v=await L.op(first?'send':'poll',first?{id:g.id,messages:msgs,think:S.think,hold,early,web,links,day,...(tight()?{}:{act})}:{id:g.id,from:g.all.length,hold,...(tight()?{}:{act})});miss=0}
-    catch(e){if(g.stop)return;if(e.kind!=='net'||++miss>4)throw e;g.wait='つなぎ直しています';await sleep(2000*miss);continue}
-    if(g.stop)return;
-    if(v.off)throw new Err('しばらく使わなかったので、GPUは返却ずみです','gone');
-    if(v.gone)throw new Err('返事が途中で切れました','other');
-    first=false;g.all+=v.text||'';g.think=v.think||0;if(v.tps){m.tps=v.tps;m.n=v.n;if(L===fake)m.fake=true}act=v.act||'';g.wait=act||(g.think?'考えています':web?'検索しています':'読んでいます');
-    if(v.done){const w=[...(v.cut?['古いやりとりは外して送りました']:[]),...(v.warn||[]),...(web&&!v.used&&!v.err&&L!==fake?[v.used==null?'このGPUは前の版で起動したので、検索できません。「終わる（GPUを返す）」のあと起動し直すと使えます':'検索せずに答えました']:[]),...(v.used!=null&&!(v.kit>=2)&&L!==fake&&/ソース|HTML|CSS|JavaScript/i.test(msgs[msgs.length-1].content)?['このGPUは前の版で起動したので、ソースコードを見る道具がありません。「終わる（GPUを返す）」のあと起動し直すと使えます']:[])];if(w.length)m.note=w.join('\n');if(v.src?.length)m.src=v.src}
-    if(v.done){g.done=true;if(v.err)m.err=v.err;break}
-  }}catch(e){if(g.stop)return;e=explain(e);m.err=e.message;g.done=true;if(e.kind==='gone'){turn++;rt={s:'off'};}}
+  if(jobs.has(c.id)||!rt.up)return;
+  if(!rt.fake&&left()<6&&Date.now()-(ls.get('bounce')||0)>120000){ask(c,true);saveC(c).then(()=>signin(true));return}   // 返事の途中で切れないように
+  const L=line(),web=S.web,g={id:uid(),L,web,wait:web?'検索しています':'読んでいます'};
+  g.body={id:g.id,think:S.think,web,day:new Date().toLocaleDateString('ja-JP',{year:'numeric',month:'long',day:'numeric',weekday:'long'}),links:[...new Set(c.msgs.flatMap(x=>(x.src||[]).map(y=>y.url)))].slice(-40),
+    messages:[...(S.sys.trim()?[{role:'system',content:S.sys.trim()}]:[]),...c.msgs.map(({role,content})=>({role,content}))]};
+  ask(c,false);saveC(c);job(c,g);
+  if(pumping||rt.s!=='ready')hand(g);else pump();
 }
+async function hand(g){g.sent=true;                       // 待っている問い合わせとは別の窓口から、質問だけを先に渡す。あとは画面を閉じても、Colabの中で答えが進む
+  for(let i=0;;i++){try{const v=await g.L.op('sync',{new:[g.body],ids:{[g.id]:0},hold:0},'ctl');g.body=null;take(v,[g]);pump();return}
+    catch(e){if(g.stop)return;if(e.kind==='net'&&(e.away||i<4)){await seen();if(e.away)i--;else await sleep(1500*(i+1));continue}e=explain(e);if(e.kind==='auth')return lost(e);end(g,e.message);return}}
+}
+const end=(g,err)=>{g.m.err=err;g.done=true;keep()};
+function lost(e){                             // サインインが切れた。書きかけはColabの中に残っているので、つなぎ直して受け取る
+  keep();if(ls.get('signed')&&Date.now()-(ls.get('bounce')||0)>120000){signin(true);return}
+  turn++;set({s:'error',err:e.message,kind:'auth',held:rt.step>0})}
+let pumping=false;
+async function pump(){                        // 書きかけの返事を、まとめて受け取る
+  if(pumping)return;pumping=true;let n=0,miss=0;
+  try{for(;;){
+    const G=[...jobs.values()].filter(g=>!g.done&&!g.stop&&!(g.sent&&g.body));if(!G.length||rt.s==='off'||rt.s==='error')break;
+    if(rt.s!=='ready'){await sleep(250);continue}                    // 準備中は follow が見ている
+    const L=G[0].L,fresh=G.filter(g=>g.body),first=G.some(g=>!g.from),hold=first&&!n?25:L===fake?4:pace(n?9:5),early=L===fake?2.5:soon();n++;
+    for(const g of G)g.due=Date.now()+(L===fake?0:jam())+(g.from?hold*1000+600:3000);
+    try{const v=await L.op('sync',{new:fresh.map(g=>g.body),ids:Object.fromEntries(G.map(g=>[g.id,g.from])),hold,early,...(tight()?{}:{acts:Object.fromEntries(G.map(g=>[g.id,g.act]))})});
+      miss=0;fresh.forEach(g=>g.body=null);take(v,G)}
+    catch(e){if(e.kind==='net'&&(e.away||++miss<=4)){await seen();if(!e.away){G.forEach(g=>g.wait='つなぎ直しています');await sleep(2000*miss)}continue}
+      e=explain(e);if(e.kind==='auth'){lost(e);break}
+      if(e.kind==='gone'){turn++;rt={s:'off'}}G.forEach(g=>end(g,e.message));paint();break}
+  }}finally{pumping=false}
+}
+function take(v,G){
+  if(v.off||v.stage==='off'){turn++;rt={s:'off'};G.forEach(g=>end(g,'しばらく使わなかったので、GPUは返却ずみです'));paint();return}
+  if(v.stage==='error'){G.forEach(g=>end(g,v.msg||'モデルが止まりました'));set({s:'error',err:v.msg||'モデルが止まりました',kind:'agent',held:true});return}
+  if(v.why&&v.spec===0&&rt.spec){S.spec={...S.spec,[shelfOf(rt.want||S)]:0};saveS();rt.spec=0;toast(v.why)}
+  for(const g of G){const x=v.r?.[g.id];if(!x||g.stop||g.done)continue;
+    if(x.gone){if(!g.body)end(g,'返事が途中で切れました');continue}
+    const m=g.m,L=g.L;g.all+=x.text||'';g.from=x.at||g.from;g.think=x.think||0;g.act=x.act||'';
+    if(x.tps){m.tps=x.tps;m.n=x.n;if(L===fake)m.fake=true}
+    g.wait=g.act||(g.think?'考えています':g.web?'検索しています':'読んでいます');
+    if(x.done){const w=[...(x.cut?['古いやりとりは外して送りました']:[]),...(x.warn||[]),...(g.web&&!x.used&&!x.err&&L!==fake?['検索せずに答えました']:[])];
+      if(w.length)m.note=w.join('\n');if(x.src?.length)m.src=x.src;if(x.sp)m.sp=x.sp;if(x.how)jot('返事',x.n+'トークン',x.tps+'tok/s',x.how);if(x.err)m.err=x.err;g.done=true;keep()}}
+}
+function reopen(){                            // 画面が閉じている間も進んでいた返事を、続きから受け取る
+  for(const o of ls.get('open')||[]){const c=chats.find(x=>x.id===o.c);if(!c||jobs.has(c.id)||!c.msgs.length||lastOf(c).role!=='user')continue;
+    job(c,{id:o.id,L:real,web:o.web,jump:true,wait:'続きを受け取っています'});if(!cur){cur=c;draw();paint();bottom(true)}}
+  keep();if(jobs.size)pump();
+}
+const tick=h=>{let d=0;const go=()=>{if(!d++)h(performance.now())};if(!document.hidden)requestAnimationFrame(go);setTimeout(go,200)};   // 画面が隠れている間や、戻った直後も止まらない
 function type(g){                            // 届いた文を、次が届くころまでかけて少しずつ見せる
   let t=performance.now(),acc=0;
   const f=now=>{
-    if(gen!==g)return;
+    if(jobs.get(g.c.id)!==g)return;
     const dt=Math.min(.25,(now-t)/1000);t=now;
     const rest=g.all.length-g.shown;
-    if(rest>0){const left=Math.max(.6,(g.due-Date.now())/1000);
+    if(rest>0&&g.jump){acc=0;g.shown=g.all.length;g.m.content=g.all;g.jump=false;live1(g)}
+    else if(rest>0){const left=Math.max(.6,(g.due-Date.now())/1000);
       acc+=dt*(g.done?Math.max(70,rest/1.6):Math.min(90,Math.max(5,rest/left)));
       const n=Math.min(rest,Math.floor(acc));
       if(n){acc-=n;let e=g.shown+n;if(/[\ud800-\udbff]/.test(g.all[e-1]))e++;g.shown=Math.min(e,g.all.length);g.m.content=g.all.slice(0,g.shown);live1(g)}
     }else live1(g);
     if(g.done&&g.shown>=g.all.length){finish(g);return}
-    (document.hidden?h=>setTimeout(()=>h(performance.now()),200):requestAnimationFrame)(f)};
-  requestAnimationFrame(f);
+    tick(f)};
+  tick(f);
 }
 function finish(g){
-  gen=null;const c=g.c,m=g.m;
+  const c=g.c,m=g.m;jobs.delete(c.id);keep();
   if(!m.content&&!m.err)m.err='答えが出ませんでした';
   saveC(c);if(cur===c)draw();paint();
 }
-function stopGen(quiet){
-  const g=gen;if(!g)return;g.stop=true;gen=null;
+function stopGen(quiet,g=mine()){
+  if(!g)return;g.stop=true;jobs.delete(g.c.id);keep();
   g.m.content=g.all.slice(0,g.shown);g.m.note=g.m.content?'途中で止めました':undefined;if(!g.m.content)g.c.msgs.splice(g.c.msgs.indexOf(g.m),1);
-  saveC(g.c);draw();paint();if(!quiet)line().op('stop',{id:g.id},'ctl').catch(()=>{});
+  saveC(g.c);draw();paint();if(!quiet)g.L.op('stop',{id:g.id},'ctl').catch(()=>{});
 }
 
 /* ---- 描く ---- */
@@ -1349,18 +1514,18 @@ async function copy(t,b){const o=b.lastChild;let ok=true;try{await navigator.cli
 const okurl=u=>{try{return/^https?:$/.test(new URL(u).protocol)}catch{return false}};
 const link=(u,...x)=>{const a=el('a');if(okurl(u)){a.href=u;a.target='_blank';a.rel='noopener noreferrer'}a.append(...x);return a};
 const srcs=L=>{const b=el('div','src');b.append(el('b','','出典'));L.forEach(x=>{let h='';try{h=new URL(x.url).hostname}catch{}b.append(link(x.url,`${x.n}. ${x.title}`,el('i','',h)))});return b};
-const speed=m=>m.tps?m.tps.toFixed(1)+' tok/s'+(m.fake?'（見本の数字）':m.n?'・'+m.n+'トークン':''):'';
+const speed=m=>m.tps?m.tps.toFixed(1)+' tok/s'+(m.fake?'（見本の数字）':(m.n?'・'+m.n+'トークン':'')+(m.sp?'・先読みあり':'')):'';
 function draw(){
   const log=$('log');log.textContent='';const c=cur;if(!c)return;
   c.msgs.forEach((m,i)=>{
     const d=el('div','m '+m.role),last=i===c.msgs.length-1;
-    if(m.role==='user'){d.append(el('div','',m.content));if(last&&!gen&&rt.s!=='ready')d.append(el('div','w','準備ができたら送ります'))}
+    if(m.role==='user'){d.append(el('div','',m.content));if(last&&!jobs.has(c.id))d.append(el('div','w','準備ができたら送ります'))}
     else{const t=el('div','t');d.append(t);
-      if(gen&&gen.m===m){d.id='live';if(m.content)md(t,m.content);else t.append(el('div','wait',gen.wait));d.append(el('div','w sp',speed(m)))}
+      const gen=jobs.get(c.id);if(gen&&gen.m===m){d.id='live';if(m.content)md(t,m.content);else t.append(el('div','wait',gen.wait));d.append(el('div','w sp',speed(m)))}
       else{refs=m.src;md(t,m.content);refs=null;if(m.src?.length)d.append(srcs(m.src));if(m.note)d.append(el('div','w',m.note));if(m.err)d.append(el('div','bad',m.err));
         const a=el('div','act');
         if(m.content){const b=el('button');b.append(ic('copy'),'コピー');b.onclick=()=>copy(m.content,b);a.append(b)}
-        if(last){const b=el('button');b.append(ic('redo'),'書き直す');b.onclick=()=>{if(gen)return;c.msgs.pop();draw();paint();rt.s==='ready'?answer(c):toast('モデルを起動すると送ります')};a.append(b)}
+        if(last){const b=el('button');b.append(ic('redo'),'書き直す');b.onclick=()=>{if(jobs.has(c.id))return;c.msgs.pop();draw();paint();if(rt.up)answer(c);else{ask(c,true);saveC(c);toast('モデルを起動すると送ります')}};a.append(b)}
         if(m.tps&&m.content)a.append(el('span','sp',speed(m)));
         d.append(a)}}
     log.append(d)});
@@ -1368,7 +1533,7 @@ function draw(){
 let painted=0;
 function live1(g){
   if(cur!==g.c)return;const d=$('live');if(!d)return;const t=d.firstChild;d.lastChild.textContent=speed(g.m);
-  if(!g.m.content){const w=t.firstChild;if(w)w.textContent=g.wait+(g.think&&!/検索|ページ/.test(g.wait)?`（${g.think}）`:'');return}
+  if(!g.m.content){const w=t.firstChild;if(w)w.textContent=g.wait+(g.think&&!/検索|ページ|待って|ソース|リンク/.test(g.wait)?`（${g.think}）`:'');return}
   const n=Date.now();if(n-painted<60&&g.shown<g.all.length)return;painted=n;
   const s=near();md(t,g.m.content);if(s)main.scrollTop=main.scrollHeight;
 }
@@ -1378,7 +1543,7 @@ function paint(){
   $('app').dataset.s=s;
   $('name').textContent=s==='off'?'ポケットLLM':rt.label||'';
   $('state').textContent={off:'止まっています',starting:'準備しています',ready:(rt.gpu||'')+' で動いています',ending:'GPUを返しています',error:'止まりました'}[s];
-  $('sample').hidden=live();$('fresh').hidden=!(newer&&!gen&&!moving&&!rt.held&&['off','ready','error'].includes(s));
+  $('sample').hidden=live();$('fresh').hidden=!(newer&&!jobs.size&&!moving&&!rt.held&&['off','ready','error'].includes(s));
   $('home').hidden=!(empty&&(s==='off'||s==='error'));$('boot').hidden=!(empty&&s==='starting');$('ideas').hidden=!(empty&&s==='ready');
   /* モデル選び */
   document.querySelectorAll('#models input').forEach(i=>i.checked=i.value===S.model);
@@ -1393,7 +1558,7 @@ function paint(){
     const ol=$('steps');if(ol.children.length!==4){ol.textContent='';T.forEach((_,i)=>{const li=el('li');li.append(el('span'),el('small'));if(i===2){const b=el('div','bar');b.append(el('i'));li.append(b)}ol.append(li)})}
     [...ol.children].forEach((li,i)=>{li.className=i<n?'did':i===n?'now':'';li.children[0].textContent=T[i][0];li.children[1].textContent=T[i][1]});
     const b=ol.children[2].children[2];b.hidden=n<2;b.firstChild.style.width=(n>2?100:p*100)+'%';
-    $('bootnote').textContent=n===2&&rest>0&&!rt.fake?'取り寄せは'+mins(rest)+'です。先に下へ書いておけば、準備ができしだい送ります。':'このまま画面を開いて待てます。先に下へ書いておけば、準備ができしだい送ります。';
+    $('bootnote').textContent=rt.testing?'先読みの深さを変えて読み込み直しながら、速さを測っています。':n===2&&rest>0&&!rt.fake?'取り寄せは'+mins(rest)+'です。先に下へ書いておけば、準備ができしだい送ります。':'このまま画面を開いて待てます。先に下へ書いておけば、準備ができしだい送ります。';
   }
   /* 下の帯 */
   const st=$('strip'),tx=$('striptext'),b=$('stripgo');let show=true;b.hidden=false;$('striplog').hidden=s!=='error'||rt.fake||rt.kind==='auth';
@@ -1403,7 +1568,7 @@ function paint(){
   else show=false;
   st.hidden=!show;
   $('think').setAttribute('aria-pressed',S.think);$('web').setAttribute('aria-pressed',S.web);
-  const go=$('go'),stop=!!gen;go.setAttribute('aria-label',stop?'止める':'送る');
+  const gen=mine(),go=$('go'),stop=!!gen;go.setAttribute('aria-label',stop?'止める':'送る');
   go.innerHTML=stop?'<svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg>':'<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
   const waiting=c&&c.msgs.length&&c.msgs[c.msgs.length-1].role==='user'&&!gen;
   go.disabled=!stop&&(!$('text').value.trim()||waiting&&s!=='ready'||s==='ending');
@@ -1414,6 +1579,8 @@ function facts(){
   const F=on?[['GPU',(rt.hw||rt.gpu||'')+(rt.gb?`（${rt.gb}GB）`:'')],['借りてから',rt.step>0||rt.s==='ready'?Math.floor(h*60)+'分':'まだ'],...(u&&rt.step>0?[['使ったユニット',rt.fake?'0（見本）':'約'+(h*u).toFixed(1)]]:[]),['自動で返す','さわらず'+S.idle+'分']]:[];
   $('facts').textContent='';F.forEach(([a,b])=>$('facts').append(el('dt','',a),el('dd','',b)));
   const tk=rt.s==='ready'&&spent(rt.times);if(tk)$('facts').append(el('dt','','起動の時間'),el('dd','',tk));
+  if(rt.s==='ready'&&!rt.fake){$('facts').append(el('dt','','先読み'),el('dd','',rt.spec?'あり（'+rt.spec+'つ先まで）':rt.head?'なし':'なし（このモデルには付いていません）'));if(rt.bench)$('facts').append(el('dt','','速さの測定'),el('dd','',benchText(rt.bench)))}
+  $('speed').hidden=!(rt.s==='ready'&&!rt.fake&&rt.head);
   const sw=$('swaps'),L=rt.s==='ready'?others():[],k=JSON.stringify([L,rt.have]);if(sw.dataset.k!==k){sw.dataset.k=k;sw.textContent='';
     if(L.length)sw.append(el('p','note','モデルの切り替え（GPUは借りたままです）'));
     L.forEach(w=>{const b=el('button','big sub',nameOf(w)+(rt.have?.includes(shelfOf(w))?'・取り寄せずみ':''));b.onclick=()=>swap(w);sw.append(b)})}
@@ -1426,10 +1593,10 @@ function names(){
   const box=$('list');box.textContent='';chats.sort((a,b)=>b.at-a.at);
   const L=chats.filter(c=>c.msgs.length);
   if(!L.length)box.append(el('p','note','まだ会話がありません'));
-  L.forEach(c=>{const r=el('div','c'+(c===cur?' on':'')),a=el('button','',c.title||'（無題）'),x=el('button','','消す');
+  L.forEach(c=>{const r=el('div','c'+(c===cur?' on':'')),a=el('button','',(jobs.has(c.id)?'書いています… ':'')+(c.title||'（無題）')),x=el('button','','消す');
     a.onclick=()=>{cur=c;draw();paint();close();bottom(true)};
     x.onclick=()=>{if(!x.classList.contains('sure')){x.classList.add('sure');x.textContent='本当に消す';setTimeout(()=>{x.classList.remove('sure');x.textContent='消す'},3500);return}
-      if(gen&&gen.c===c)stopGen();chats.splice(chats.indexOf(c),1);if(!c.demo)put(c.id,null);if(cur===c)cur=null;draw();paint();names()};
+      if(jobs.has(c.id))stopGen(false,jobs.get(c.id));ask(c,false);chats.splice(chats.indexOf(c),1);if(!c.demo)put(c.id,null);if(cur===c)cur=null;draw();paint();names()};
     r.append(a,x);box.append(r)});
 }
 
@@ -1441,7 +1608,7 @@ async function look(){                       // 開いたときと戻ってき�
   try{const r=await fetch(page,{cache:'no-store',credentials:'omit'}),v=r.ok?verOf(await r.text()):'';if(v>VER){if(v!==newer)jot('新しい版',v);newer=v}else if(v)newer=null;paint()}catch{looked=0}
 }
 async function change(){
-  if(gen||moving)return;moving=true;const b=$('switch');b.textContent='切り替えています';b.disabled=true;
+  if(jobs.size||moving)return;moving=true;const b=$('switch');b.textContent='切り替えています';b.disabled=true;
   try{const r=await fetch(page,{cache:'reload',credentials:'omit'}),v=r.ok?verOf(await r.text()):'';if(!(v>VER))throw 0;   // 端末に残った写しを新しい版で上書きしてから開き直す
     for(let i=0;i<20&&queue.size;i++)await sleep(100);
     ls.set('moved',{v,at:Date.now(),cur:cur&&!cur.demo?cur.id:null,n:1});location.reload()}
@@ -1467,7 +1634,7 @@ $('start').onclick=()=>{if(rt.kind==='auth'&&rt.held){signin(false);return}if(rt
 $('menu').onclick=()=>{names();sheet('side')};$('chip').onclick=()=>{facts();sheet('info')};
 $('new').onclick=$('new2').onclick=()=>{cur=null;draw();paint();close()};
 $('veil').onclick=$('closeinfo').onclick=$('closeset').onclick=close;
-$('openset').onclick=()=>{$('sys').value=S.sys;$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
+$('openset').onclick=()=>{$('sys').value=S.sys;$('spec').value=S.nospec?'0':'';$('idle').value=S.idle;$('mode').value=S.mode;sheet('set')};
 $('sys').onchange=e=>{S.sys=e.target.value;saveS()};
 $('idle').onchange=e=>{S.idle=+e.target.value;saveS();if(rt.s==='ready')line().op('idle',{idle:S.idle},'ctl').catch(()=>{})};
 async function mode(v){
@@ -1487,12 +1654,14 @@ $('signout').onclick=()=>{if(rt.held||!['off','error'].includes(rt.s)&&!rt.fake)
   const v=tok?.v;forget();ls.set('signed',false);S.mode='sample';saveS();rt={s:'off'};if(v)fetch(REVOKE,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:v})}).catch(()=>{});cur=null;draw();paint();close();toast('サインアウトしました')};
 $('mode').onchange=e=>mode(e.target.value);$('connect').onclick=()=>{if(rt.s==='error'&&!rt.held)rt={s:'off'};mode('colab')};
 $('think').onclick=()=>{S.think=!S.think;saveS();paint()};
+$('spec').onchange=e=>{S.nospec=e.target.value==='0';saveS();if(rt.s==='ready'&&!rt.fake&&rt.head){if(jobs.size)toast('次の起動から変わります');else tune([S.nospec?0:S.spec[shelfOf(rt.want)]||2])}};
+$('speed').onclick=()=>{if(jobs.size){toast('返事が終わってから押してください');return}toast('短い文章を3回書かせて測ります');tune([2,3,0])};
 $('size').onchange=e=>{S.light=!!e.target.value;saveS();paint()};
 $('web').onclick=()=>{S.web=!S.web;saveS();paint();if(S.web&&!ls.get('webtold')){ls.set('webtold',true);toast('検索する言葉は、DuckDuckGoかWikipediaに送られます')}};
 const tx=$('text'),grow=()=>{tx.style.height='44px';tx.style.height=Math.min(150,tx.scrollHeight)+'px'};
 tx.oninput=()=>{grow();paint();ls.set('draft',tx.value)};
 tx.onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)&&!e.isComposing){e.preventDefault();$('go').click()}};
-$('go').onclick=()=>{if(gen){stopGen();return}const t=tx.value.trim();if(!t)return;tx.value='';ls.set('draft','');grow();send(t)};
+$('go').onclick=()=>{if(mine()){stopGen();return}const t=tx.value.trim();if(!t)return;tx.value='';ls.set('draft','');grow();send(t)};
 addEventListener('keydown',e=>{if(e.key==='Escape')close()});
 setInterval(()=>{if(!$('info').hidden)facts()},5000);
 const start=d=>{tx.value=d?.draft??ls.get('draft')??'';grow();paint()};
