@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-1pfVTqnLVtmBifbp+PYaVEhrV32rbztpvvF2fxXhH90='; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-QbYHBFRsRhic6VjAuag+VNbBVqiWWvG7trh1M9aWVl8='; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -121,6 +121,8 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
         <input type="text" id="quant" aria-label="圧縮の種類" placeholder="圧縮の種類（例 Q4_K_M）" autocapitalize="off" autocorrect="off" spellcheck="false">
       </div>
       <div class="row"><span>GPU</span><select id="gpu" aria-label="GPU"></select></div>
+      <div class="row" id="sizerow"><span>モデルの大きさ</span><select id="size" aria-label="モデルの大きさ"><option value="">ふつう</option><option value="1">軽い（起動を短く）</option></select></div>
+      <p class="note" id="sizenote" hidden></p>
       <button class="big" id="start">起動する</button>
       <p class="note">ユニットの減り方は、利用者の報告から出した目安です。起動の間も減ります。</p>
     </section>
@@ -130,7 +132,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
       <ol id="steps"></ol>
       <button class="big sub" id="cancel">起動をやめる</button>
     </section>
-    <section id="ideas" hidden><h1>準備ができました</h1><div class="try" id="try"></div></section>
+    <section id="ideas" hidden><h1>準備ができました</h1><p class="note" id="took" style="margin-bottom:16px"></p><div class="try" id="try"></div></section>
     <div id="log" aria-live="polite"></div>
   </main>
   <footer>
@@ -150,6 +152,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
 </nav>
 <section class="sheet" id="info" hidden role="dialog" aria-label="モデルの状態">
   <h2 id="infoname"></h2><dl id="facts"></dl>
+  <div id="swaps"></div>
   <button class="big" id="bye">終わる（GPUを返す）</button>
   <button class="big sub" id="closeinfo">会話に戻る</button>
 </section>
@@ -177,13 +180,15 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;margin:0 0 6px}dt{c
   <button class="big sub" id="closegoogle">閉じる</button>
 </section>
 <script type="text/plain" id="agent"># ColabのGPUの中で動く係。モデルを用意し、127.0.0.1だけで返事をする（外には公開しない）。
-import glob, json, os, re, secrets, shutil, socket, subprocess, sys, tarfile, threading, time
+import glob, json, os, re, secrets, shutil, signal, socket, subprocess, sys, tarfile, threading, time
 import html, http.client, ipaddress, urllib.error, urllib.parse, urllib.request, zlib
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PHONE_PORT", "47111"))
 ROOT = os.environ.get("PHONE_ROOT", "/content/phone_llm")
+VER = sys.argv[1] if len(sys.argv) > 1 else ""       # アプリの版。違えば、この係だけを入れ替える
 BUILD = "b12939"  # llama.cpp公式の配布版
 QWEN, FREE, FLASH = ("unsloth/Qwen3.8-27B-GGUF", "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
                      "unsloth/Qwen3.8-Flash-Next-GGUF")
@@ -191,7 +196,7 @@ QWEN, FREE, FLASH = ("unsloth/Qwen3.8-27B-GGUF", "huihui-ai/Huihui-Qwen3.8-27B-a
 class Oops(Exception):
     pass
 
-st = {"stage": "idle", "msg": "", "done": 0, "total": 0, "gpu": "", "gb": 0, "model": "", "v": 0, "since": time.time()}
+st = {"stage": "idle", "msg": "", "done": 0, "total": 0, "gpu": "", "gb": 0, "model": "", "v": 0, "since": time.time(), "ver": VER, "times": {}, "have": []}
 cv = threading.Condition()
 gens, llm, url, want, idle, touched = {}, None, "", None, 15, time.time()
 
@@ -216,6 +221,8 @@ def pick(w, gb):
         if gb < 75:
             raise Oops("Flash-Nextには80GB以上のGPUが要ります")
         return FLASH, "UD-IQ3_XXS", 32768, ["-lm", "mmap", "-lzm", "on", "-ot", "per_layer_token_embd=CPU"]
+    if w.get("light") and gb >= 20:                   # 軽いほう。取り寄せる量が減るかわりに、正確さは少し落ちる
+        return (FREE if w["model"] == "free" else QWEN), "UD-Q3_K_XL", 65536 if gb >= 35 else 32768, []
     q, c = ("Q8_0", 65536) if gb >= 35 else ("UD-Q4_K_XL", 32768) if gb >= 20 else ("UD-IQ3_XXS", 8192)
     return (FREE if w["model"] == "free" else QWEN), q, c, []
 
@@ -243,11 +250,12 @@ def engine():
     if not (find() and os.path.exists(d + "/ok")):
         os.makedirs(d, exist_ok=True)
         n = f"llama-{BUILD}-bin-ubuntu-cuda-12.8-x64.tar.gz"
-        for x in (n, "cudart-" + n):
+        def part(x):
             urllib.request.urlretrieve(f"https://github.com/ggml-org/llama.cpp/releases/download/{BUILD}/{x}", f"{d}/{x}")
             with tarfile.open(f"{d}/{x}") as t:
                 t.extractall(d, filter="data")
             os.remove(f"{d}/{x}")
+        with ThreadPoolExecutor(2) as many: list(many.map(part, (n, "cudart-" + n)))
         open(d + "/ok", "w").close()
     return find()[0]
 
@@ -259,6 +267,26 @@ def size_of(d):
             except OSError: pass
     return n
 
+def label(w): return f"{w['repo']}/{w['quant']}" if w["model"] == "custom" else w["model"] + ("-light" if w.get("light") else "")
+
+def shelf(add=None):
+    """このGPUに残っている、取り寄せずみのモデル"""
+    p = ROOT + "/models/have.json"
+    try: h = json.load(open(p))
+    except (OSError, ValueError): h = {}
+    h.update(add or {})
+    h = {k: fs for k, fs in h.items() if all(os.path.exists(f) and os.path.getsize(f) == n for f, n in fs)}
+    os.makedirs(ROOT + "/models", exist_ok=True); json.dump(h, open(p, "w")); say(have=list(h))
+    return h
+
+def clear(room, keep):
+    """場所が足りないときだけ、使っていないモデルを古い順に消す"""
+    old = sorted((os.path.getmtime(f), f) for f in glob.glob(f"{ROOT}/models/**/*.gguf", recursive=True) if f not in keep)
+    for _, f in old:
+        if shutil.disk_usage(ROOT).free >= room: break
+        os.remove(f)
+    if old: shelf()
+
 def fetch(repo, fs):
     from huggingface_hub import hf_hub_download
     d = f"{ROOT}/models/" + repo.replace("/", "__")
@@ -266,13 +294,18 @@ def fetch(repo, fs):
     have = lambda f, n: os.path.exists(f"{d}/{f}") and os.path.getsize(f"{d}/{f}") == n
     need = [(f, n) for f, n in fs if not have(f, n)]
     total = sum(n for _, n in fs)
+    if need: clear(sum(n for _, n in need) + 3e9, {f"{d}/{f}" for f, _ in fs})
     if sum(n for _, n in need) + 3e9 > shutil.disk_usage(ROOT).free:
         raise Oops(f"ディスクの空きが足りません（{total / 1e9:.0f}GB必要です）")
     before = size_of(d) - sum(n for f, n in fs if have(f, n))
     end = threading.Event()
+    t0, got0, peak = time.time(), sum(n for f, n in fs if have(f, n)), [0]
     def watch():
+        past = [(t0, got0)]
         while not end.wait(1):
-            say(done=max(0, min(total, size_of(d) - before)), total=total)
+            n = max(0, min(total, size_of(d) - before)); past.append((time.time(), n)); a = past[max(0, len(past) - 6)]
+            peak[0] = max(peak[0], (n - a[1]) / max(1, past[-1][0] - a[0]))      # 5秒ごとの速さの、いちばん速いところ
+            say(done=n, total=total)
     threading.Thread(target=watch, daemon=True).start()
     try:
         for f, n in need:
@@ -281,6 +314,7 @@ def fetch(repo, fs):
         raise Oops(f"モデルを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）")
     finally:
         end.set()
+    st["times"].update(download=round(time.time() - t0, 1), gb=round((total - got0) / 1e9, 2), peak=round(peak[0] / 1e6))
     say(done=total, total=total)
     return f"{d}/{fs[0][0]}"
 
@@ -304,27 +338,42 @@ def start(exe, gguf, ctx, extra):
         try:
             if urllib.request.urlopen(url + "/health", timeout=5).status == 200: return
         except OSError: pass
-        time.sleep(.5)
+        time.sleep(.1)
+
+def tools_here():
+    """速さを考える手がかり。取り寄せの部品の版と、機械の大きさ"""
+    from importlib import metadata
+    def v(n):
+        try: return metadata.version(n)
+        except metadata.PackageNotFoundError: return "なし"
+    ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+    return f"cpu {os.cpu_count()} ram {ram:.0f}GB disk {shutil.disk_usage(ROOT).free / 1e9:.0f}GB空き hub {v('huggingface_hub')} xet {v('hf_xet')}"
 
 def setup(w):
+    t0 = time.time()
     try:
-        say(stage="gpu", msg="", done=0, total=0, model=w["model"], since=time.time())
-        name, gb = gpu(); say(gpu=name, gb=round(gb))
-        repo, q, ctx, extra = pick(w, gb)
-        fs = files(repo, q)
+        say(stage="gpu", msg="", done=0, total=0, model=w["model"], times={})
+        if llm and llm.poll() is None: llm.terminate(); llm.wait()      # 切り替えのとき。前のモデルをGPUから降ろす
         box = {}
         def eng():
             try: box["exe"] = engine()
             except Exception as e: box["err"] = f"実行エンジンを取り寄せられません（{type(e).__name__}: {str(e)[:120]}）"
-        t = threading.Thread(target=eng, daemon=True); t.start()
+            box["sec"] = round(time.time() - t0, 1)
+        t = threading.Thread(target=eng, daemon=True); t.start()          # モデルを探すのと同時に始める
+        name, gb = gpu(); say(gpu=name, gb=round(gb))
+        repo, q, ctx, extra = pick(w, gb)
+        fs = files(repo, q)
+        times = st["times"]; times["look"] = round(time.time() - t0, 1); st["env"] = tools_here()
         say(stage="download", total=sum(n for _, n in fs))
-        gguf = fetch(repo, fs)
-        t.join()
+        gguf = fetch(repo, fs); t1 = time.time()
+        shelf({label(w): [[f"{ROOT}/models/{repo.replace('/', '__')}/{f}", n] for f, n in fs]})
+        t.join(); times.update(engine=box["sec"], extra=round(time.time() - t1, 1)); t1 = time.time()
         if "err" in box: raise Oops(box["err"])
         say(stage="load")
         start(box["exe"], gguf, ctx, extra)
         try: caps = json.loads(urllib.request.urlopen(url + "/props", timeout=10).read()).get("chat_template_caps") or {}
         except (OSError, ValueError): caps = {}
+        times.update(load=round(time.time() - t1, 1), total=round(time.time() - t0, 1)); print("times", json.dumps(times), st["env"], flush=True)
         say(stage="ready", file=os.path.basename(gguf), quant=q, ctx=ctx, tools=caps.get("supports_tool_calls", True))
     except Oops as e:
         say(stage="error", msg=str(e))
@@ -735,6 +784,7 @@ def stream(g, msgs, think, extra, choice):
                 x["function"]["name"] += f.get("name") or ""; x["function"]["arguments"] += f.get("arguments") or ""
             if d.get("content") or d.get("reasoning_content"):
                 with cv:
+                    if "first" not in st["times"]: st["times"]["first"] = round(time.time() - g["t"], 1)
                     if d.get("content"):
                         if g["act"] and d["content"].strip(): g["act"] = ""
                         g["first"] = g["first"] or time.time(); g["text"] += d["content"]; said += d["content"]
@@ -854,7 +904,8 @@ def ops(op, b):
     if op == "status":
         end = time.time() + min(b.get("hold", 0), 60)
         with cv:
-            while st["stage"] == b.get("stage") and time.time() < end: cv.wait(.5)
+            # final のときは、準備が終わるまで返事をしない。問い合わせの回数を使い切って、終わりに気づくのが遅れないように
+            while (st["stage"] in ("gpu", "download", "load") if b.get("final") else st["stage"] == b.get("stage")) and time.time() < end: cv.wait(.5)
             return {**st, "want": want, "age": time.time() - st["since"]}
     if op == "send":
         with cv:
@@ -862,7 +913,7 @@ def ops(op, b):
                 if st["stage"] != "ready": return {"err": "モデルの準備ができていません", "done": True, "text": "", "at": 0}
                 for g in gens.values(): g["stop"] = True
                 g = dict(text="", think=0, n=0, t0=None, t1=0, first=None, done=False, err="", cut=False, stop=False, tools=[], refs=[], src=[], warn=[],
-                         read=set(), may=set(), tried=0, hits=0, shut=False, why="", act="", list={}, code=False, ctx=st.get("ctx", 8192))
+                         read=set(), may=set(), tried=0, hits=0, shut=False, why="", act="", list={}, code=False, t=time.time(), ctx=st.get("ctx", 8192))
                 gens[b["id"]] = g
                 while len(gens) > 8: gens.pop(next(iter(gens)))
                 threading.Thread(target=run, args=(g, b["messages"], bool(b.get("think")), bool(b.get("web")), b.get("links") or [], str(b.get("day") or "")), daemon=True).start()
@@ -878,6 +929,43 @@ def ops(op, b):
     if op == "bye":
         threading.Thread(target=leave, daemon=True).start(); return {"ok": True}
     return {"err": "?"}
+
+class Kept:
+    """前の版の係から引き継いだ、動いているモデル"""
+    def __init__(s, pid): s.pid = pid
+    def poll(s):
+        try: return 1 if open(f"/proc/{s.pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z" else None
+        except OSError: return 1
+    def send(s, sig):
+        try: os.kill(s.pid, sig)
+        except OSError: pass
+    def terminate(s): s.send(signal.SIGTERM)
+    def kill(s): s.send(signal.SIGKILL)
+    def wait(s):
+        for i in range(300):
+            if s.poll() is not None: return
+            if i == 200: s.kill()
+            time.sleep(.1)
+
+def adopt(mins):
+    """動いている前の版の係と入れ替わる。モデルは降ろさない。引き継げないと分かったら、何もせずに終わる"""
+    global llm, url, want, idle
+    was = json.loads(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/status", b"{}"), timeout=10).read())
+    if was["stage"] != "ready": sys.exit("前の係は準備中です")
+    run = {}
+    for f in glob.glob("/proc/[0-9]*/cmdline"):
+        try: run[int(f.split("/")[2])] = open(f, "rb").read().decode(errors="replace").split("\0")
+        except OSError: pass
+    mine = lambda x, end: x.startswith(ROOT + "/") and x.endswith(end)
+    model = [(p, a) for p, a in run.items() if any(mine(x, "/llama-server") for x in a[:2]) and "--port" in a]
+    olds = [p for p, a in run.items() if p != os.getpid() and any(mine(x, ".py") and "/agent" in x for x in a[1:2])]
+    if len(model) != 1 or not olds: sys.exit("引き継ぐモデルが見つかりません")
+    at = f"http://127.0.0.1:{model[0][1][model[0][1].index('--port') + 1]}"
+    if urllib.request.urlopen(at + "/health", timeout=10).status != 200: sys.exit("モデルが返事をしません")
+    for p in olds: os.kill(p, signal.SIGKILL)
+    llm, url, want, idle = Kept(model[0][0]), at, was["want"], mins
+    st.update({k: v for k, v in was.items() if k not in ("want", "age", "ver")}); st.setdefault("times", {})
+    shelf({label(want): [[a, os.path.getsize(a)] for a in model[0][1] if a.endswith(".gguf")][:1]} if "have" not in was else None)
 
 class H(BaseHTTPRequestHandler):
     def log_message(s, *a): pass
@@ -897,7 +985,12 @@ def guard():
 
 if __name__ == "__main__":
     os.makedirs(ROOT, exist_ok=True)
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    if len(sys.argv) > 3 and sys.argv[2] == "adopt": adopt(float(sys.argv[3]))
+    for i in range(50):
+        try: srv = ThreadingHTTPServer(("127.0.0.1", PORT), H); break
+        except OSError:
+            if i == 49: raise
+            time.sleep(.1)
     threading.Thread(target=guard, daemon=True).start()
     srv.serve_forever()
 </script>
@@ -915,7 +1008,7 @@ const GPUS={T4:{gb:16,u:1.2,t:'約1.2'},L4:{gb:24,u:1.9,t:'約1.9'},A100:{gb:80,
 const model=id=>MODELS.find(m=>m.id===id)||MODELS[0];
 
 /* ---- 覚えておくもの ---- */
-let S={model:'qwen',gpu:'auto',repo:'',quant:'',sys:'',idle:15,mode:'sample',think:false,web:false,client:''};
+let S={model:'qwen',gpu:'auto',repo:'',quant:'',sys:'',idle:15,mode:'sample',think:false,web:false,light:false,client:''};
 let chats=[],cur=null,store=null,saved=new Map();
 const ls={get(k){try{return JSON.parse(localStorage.getItem('pl.'+k))}catch{return null}},set(k,v){try{localStorage.setItem('pl.'+k,JSON.stringify(v))}catch{}}};
 Object.assign(S,ls.get('settings')||{});
@@ -948,7 +1041,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-30e',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-30f',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -1041,11 +1134,22 @@ def ask():
     return u.urlopen(u.Request("http://127.0.0.1:47111/setup",json.dumps(${this.py(b)}).encode()),timeout=20).read().decode()
 try: r=ask()
 except OSError:
-    subprocess.Popen([sys.executable,"/content/phone_llm/agent.py"],stdout=open("/content/phone_llm/agent.log","w"),stderr=subprocess.STDOUT,start_new_session=True)
+    subprocess.Popen([sys.executable,"/content/phone_llm/agent.py","${VER}"],stdout=open("/content/phone_llm/agent.log","w"),stderr=subprocess.STDOUT,start_new_session=True)
     for i in range(60):
         time.sleep(.25)
         try: r=ask();break
         except OSError: r='{"stage":"error","msg":"係のプログラムが動きません"}'
+print(r)`)},
+  renew(mins){return this.exec('ctl',`import json,os,subprocess,sys,time,urllib.request as u
+p="/content/phone_llm/agent-${VER}.py"
+open(p,"w").write(${this.py($('agent').textContent)})
+q=subprocess.Popen([sys.executable,p,"${VER}","adopt","${+mins||15}"],stdout=open("/content/phone_llm/agent.log","a"),stderr=subprocess.STDOUT,start_new_session=True)
+r="{}"
+for i in range(80):
+    time.sleep(.25)
+    try: r=u.urlopen(u.Request("http://127.0.0.1:47111/status",b"{}"),timeout=20).read().decode()
+    except OSError: continue
+    if json.loads(r).get("ver")=="${VER}" or q.poll() is not None: break
 print(r)`)}
 };
 /* 見本: Colabのふりをする。時間は短くしてある */
@@ -1075,6 +1179,7 @@ const line=()=>rt.fake?fake:real;
 /* ---- GPUとモデルの状態 ---- */
 let rt={s:'off'},specs=null,turn=0;
 const set=o=>{Object.assign(rt,o);paint()};
+const wantOf=id=>({model:id,...(id==='custom'?{repo:S.repo,quant:S.quant}:S.light&&(id==='qwen'||id==='free')?{light:true}:{})}),nameOf=w=>w.model==='custom'?String(w.repo).split('/')[1]:model(w.model).name+(w.light?'（軽い）':'');
 const order=()=>S.gpu==='auto'?model(S.model).gpus:[S.gpu];
 function specFor(g){
   const any=(specs||[]).some(x=>x.eligible===true),k=(specs||[]).filter(x=>x.key?.accelerator===g&&(any?x.eligible===true:x.eligible!==false)).map(x=>x.key);
@@ -1082,8 +1187,8 @@ function specFor(g){
 async function boot(){
   if(S.model==='custom'&&(!/^[\w.-]+\/[\w.-]+$/.test(S.repo)||!/^[\w.-]+$/.test(S.quant))){$('repo').focus();toast('置き場所と圧縮の種類を入れてください');return}
   if(live()&&left()<25){signin(left()>0||ls.get('signed'),'boot');return}         // 起動の途中で切れないように、先につなぎ直す
-  const my=++turn,want={model:S.model,...(S.model==='custom'?{repo:S.repo,quant:S.quant}:{})};
-  rt={s:'starting',step:0,model:S.model,label:S.model==='custom'?S.repo.split('/')[1]:model(S.model).name,fake:!live(),t:Date.now(),want};paint();
+  const my=++turn,want=wantOf(S.model),t0=Date.now();
+  rt={s:'starting',step:0,model:S.model,label:nameOf(want),t0,fake:!live(),t:Date.now(),want};paint();
   const L=line(),ok=()=>my===turn;
   try{
     specs=(await L.tool('list_runtime_specs',{})).runtimeSpecs||[];if(!ok())return;
@@ -1095,12 +1200,12 @@ async function boot(){
       try{let r;for(let i=0;;i++){try{r=await L.tool('create_runtime',{requestId,runtimeId:id,runtime:{runtimeSpec:key}});break}
           catch(e){if(e.kind!=='net'||i>3)throw e;if(!ok())break}}         // 同じ番号なので、二重には借りない
         if(!ok()){drop(L,r?.name||'runtimes/'+id);return}
-        set({name:r.name||rt.name,t:Date.now(),step:1});if(!rt.fake)ls.set('mine',rt.name);last=null;break}
+        set({name:r.name||rt.name,t:Date.now(),step:1,borrow:(Date.now()-t0)/1000});if(!rt.fake)ls.set('mine',rt.name);last=null;break}
       catch(e){last=e;if(e.kind!=='full')drop(L,'runtimes/'+id);if(['net','auth','slow','setup'].includes(e.kind)||!ok())break}}
     if(last)throw last;
     let v;for(let i=0;;i++){try{v=await L.begin({want,idle:S.idle});break}catch(e){          // 借りた直後は、まだつながらないことがある
       if(!ok())return;if(i>4||!['gone','net','slow'].includes(e.kind))throw e;await sleep(4000+3000*i)}}
-    await follow(L,v,my);
+    set({reach:(Date.now()-rt.t)/1000});await follow(L,v,my);
   }catch(e){if(!ok())return;if(e.kind==='gone'&&rt.step>0&&!rt.fake){drop(L,rt.name);e=new Err('GPUとの接続が切れたため、GPUを返しました。もう一度起動してください','lost');rt.step=0}if(ok())fail(e)}
 }
 async function follow(L,v,my){
@@ -1110,9 +1215,14 @@ async function follow(L,v,my){
     if(v.stage==='error')throw new Err(v.msg||'準備できませんでした','agent');
     if(v.stage==='off')throw new Err('GPUは返却ずみです','gone');
     const sp=v.done&&rt.last&&v.done>rt.last.d?(v.done-rt.last.d)/((Date.now()-rt.last.t)/1000):rt.speed;
-    set({step:{gpu:1,download:2,load:3,ready:4}[v.stage]||1,done:v.done,total:v.total,speed:sp,last:{d:v.done||0,t:Date.now()},hw:v.gpu,gb:v.gb});
-    if(v.stage==='ready'){set({s:'ready'});flush();return}
-    try{v=await L.op('status',{stage:v.stage,hold:15});miss=0}catch(e){if(e.kind!=='net'||++miss>6)throw e;while(document.hidden)await sleep(500);await sleep(3000)}
+    set({step:{gpu:1,download:2,load:3,ready:4}[v.stage]||1,done:v.done,total:v.total,speed:sp,last:{d:v.done||0,t:Date.now()},hw:v.gpu,gb:v.gb,have:v.have||rt.have});
+    if(v.stage==='ready'){
+      if(!rt.fake&&v.ver!==VER&&!rt.renewed){rt.renewed=true;           // 前の版で起動したGPU。モデルは残して、中の係だけを入れ替える
+        try{const w=await L.renew(S.idle);if(my!==turn)return;jot('中の係',w.ver===VER?'入れ替え':'入れ替えできず '+(w.ver||'前の版'));if(w.ver===VER)v={...v,...w}}catch(e){jot('中の係','入れ替えできず',e.message)}
+        set({have:v.have||rt.have})}
+      const x=v.times||{};if(rt.t0){x.all=(Date.now()-rt.t0)/1000;x.borrow=rt.borrow;x.reach=rt.reach;jot('起動の時間',JSON.stringify(x),v.env||'')}
+      set({s:'ready',times:x,t0:0});flush();return}
+    try{v=await L.op('status',{stage:v.stage,final:1,hold:v.stage==='load'?45:v.stage==='gpu'?6:Math.max(16,pace(8))});miss=0}catch(e){if(e.kind!=='net'||++miss>6)throw e;while(document.hidden)await sleep(500);await sleep(3000)}
   }
 }
 function fail(e){e=explain(e);jot('停止',e.kind,e.message);const lost=e.kind==='gone';set({s:lost?'off':'error',err:e.message,kind:e.kind,held:!lost&&rt.step>0});if(lost)toast(e.message)}
@@ -1124,6 +1234,22 @@ async function bye(){
   if(await drop(L,name)){rt={s:'off'};paint();toast('GPUを返しました')}
   else set({s:'error',kind:'bye',held:true,err:'GPUを返せたか確かめられません。もう一度押してください'})
 }
+async function swap(want){                   // GPUは借りたまま、モデルだけを替える
+  if(rt.s!=='ready')return;if(!rt.fake&&left()<10){toast('先にサインインし直してください');google();return}
+  stopGen(true);close();const my=++turn,L=line();S.model=want.model;saveS();
+  set({s:'starting',step:1,model:want.model,label:nameOf(want),want,done:0,total:0,speed:0,last:null,times:null,t0:Date.now(),borrow:0,reach:0});
+  try{await follow(L,await L.begin({want,idle:S.idle}),my)}
+  catch(e){if(my===turn)fail(e)}
+}
+const others=()=>MODELS.filter(m=>(GPUS[rt.gpu]?.gb||0)>=(m.id==='flash'?75:0)&&(m.id!=='custom'||S.repo&&S.quant)).map(m=>wantOf(m.id)).filter(w=>JSON.stringify(w)!==JSON.stringify(rt.want));
+const shelfOf=w=>w.model==='custom'?w.repo+'/'+w.quant:w.model+(w.light?'-light':'');
+const span=s=>s>=60?Math.floor(s/60)+'分'+Math.round(s%60)+'秒':s>=10?Math.round(s)+'秒':(+s).toFixed(1)+'秒';
+function spent(x){                            // 測った時間だけを出す
+  if(!x||x.total==null)return'';const a=[];
+  if(x.borrow)a.push('GPUを借りる '+span(x.borrow));
+  a.push(x.gb?'取り寄せ '+span(x.download)+'（'+x.gb.toFixed(1)+'GB、毎秒'+Math.round(x.gb*1000/Math.max(.1,x.download))+'MB）':'取り寄せなし');
+  a.push('GPUに読み込む '+span(x.load));const all=x.all||x.total,rest=all-(x.borrow||0)-(x.download||0)-(x.load||0);if(rest>=1)a.push('そのほか '+span(rest));
+  return'起動に'+span(all)+'：'+a.join('、')}
 async function resume(){                     // 前に起動したままのGPUがあれば、つなぎ直す
   if(!live()||rt.s!=='off')return;
   const my=++turn;
@@ -1133,7 +1259,7 @@ async function resume(){                     // 前に起動したままのGPU�
     rt={s:'starting',step:1,name:m.name,gpu:m.runtimeSpec?.accelerator,t:Date.now(),fake:false,label:'前回のモデル',back:true};paint();
     const v=await real.op('status',{hold:0});if(my!==turn)return;
     if(!v.want){throw new Err('前回のGPUが残っていますが、モデルは動いていません','agent')}
-    set({model:v.want.model,want:v.want,t:Date.now()-(v.age||0)*1000,label:v.want.model==='custom'?String(v.want.repo).split('/')[1]:model(v.want.model).name});
+    set({model:v.want.model,want:v.want,have:v.have,t:Date.now()-(v.age||0)*1000,label:nameOf(v.want)});
     await follow(real,v,my);
   }catch(e){if(my===turn&&rt.s!=='off')fail(e);else if(['none','auth','allow'].includes(e.kind))toast(e.message)}
 }
@@ -1256,7 +1382,8 @@ function paint(){
   $('home').hidden=!(empty&&(s==='off'||s==='error'));$('boot').hidden=!(empty&&s==='starting');$('ideas').hidden=!(empty&&s==='ready');
   /* モデル選び */
   document.querySelectorAll('#models input').forEach(i=>i.checked=i.value===S.model);
-  $('custom').hidden=S.model!=='custom';$('gpu').value=S.gpu;
+  $('custom').hidden=S.model!=='custom';const two=['qwen','free'].includes(S.model);$('sizerow').hidden=!two;$('size').value=S.light?'1':'';$('sizenote').hidden=!(two&&S.light);$('sizenote').textContent='約13GBの圧縮を使い、取り寄せる量を4GBほど減らします。答えの正確さは少し落ちます。T4では、どちらでも約11GBのいちばん小さいものを使います。';$('gpu').value=S.gpu;
+  $('took').textContent=spent(rt.times);
   $('start').textContent=s==='error'?'もう一度起動する':'起動する';
   /* 準備の進み具合 */
   if(s==='starting'){
@@ -1286,6 +1413,10 @@ function facts(){
   $('infoname').textContent=on?rt.label||'':'モデルは止まっています';
   const F=on?[['GPU',(rt.hw||rt.gpu||'')+(rt.gb?`（${rt.gb}GB）`:'')],['借りてから',rt.step>0||rt.s==='ready'?Math.floor(h*60)+'分':'まだ'],...(u&&rt.step>0?[['使ったユニット',rt.fake?'0（見本）':'約'+(h*u).toFixed(1)]]:[]),['自動で返す','さわらず'+S.idle+'分']]:[];
   $('facts').textContent='';F.forEach(([a,b])=>$('facts').append(el('dt','',a),el('dd','',b)));
+  const tk=rt.s==='ready'&&spent(rt.times);if(tk)$('facts').append(el('dt','','起動の時間'),el('dd','',tk));
+  const sw=$('swaps'),L=rt.s==='ready'?others():[],k=JSON.stringify([L,rt.have]);if(sw.dataset.k!==k){sw.dataset.k=k;sw.textContent='';
+    if(L.length)sw.append(el('p','note','モデルの切り替え（GPUは借りたままです）'));
+    L.forEach(w=>{const b=el('button','big sub',nameOf(w)+(rt.have?.includes(shelfOf(w))?'・取り寄せずみ':''));b.onclick=()=>swap(w);sw.append(b)})}
   $('bye').hidden=!on||rt.s==='ending';
 }
 function sheet(id){close();$(id).hidden=$('veil').hidden=false;$(id).querySelector('button,select,textarea')?.focus({preventScroll:true})}
@@ -1356,6 +1487,7 @@ $('signout').onclick=()=>{if(rt.held||!['off','error'].includes(rt.s)&&!rt.fake)
   const v=tok?.v;forget();ls.set('signed',false);S.mode='sample';saveS();rt={s:'off'};if(v)fetch(REVOKE,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:v})}).catch(()=>{});cur=null;draw();paint();close();toast('サインアウトしました')};
 $('mode').onchange=e=>mode(e.target.value);$('connect').onclick=()=>{if(rt.s==='error'&&!rt.held)rt={s:'off'};mode('colab')};
 $('think').onclick=()=>{S.think=!S.think;saveS();paint()};
+$('size').onchange=e=>{S.light=!!e.target.value;saveS();paint()};
 $('web').onclick=()=>{S.web=!S.web;saveS();paint();if(S.web&&!ls.get('webtold')){ls.set('webtold',true);toast('検索する言葉は、DuckDuckGoかWikipediaに送られます')}};
 const tx=$('text'),grow=()=>{tx.style.height='44px';tx.style.height=Math.min(150,tx.scrollHeight)+'px'};
 tx.oninput=()=>{grow();paint();ls.set('draft',tx.value)};
