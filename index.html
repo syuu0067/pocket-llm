@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-KG4mUheJN85qEBnhBTaN3PY1AWdy2wnpcbBB/VrhpKU='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-YE5UTl+0dyY6DEoXm8o+eH3lVIKHkS/SYYsyWv9b1dc='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -1889,7 +1889,7 @@ def digest(g, msgs, extra):
     act(g, "ここまでのことを、作業メモにまとめています")
     ask = ("（アプリからの知らせ）会話が長くなったので、上の古い結果はこのあと短くします。作業を続けるのに要ることを、次の4つの見出しで書き出してください。見出しと中身だけを書き、道具は使わないでください。\n目的:\n分かったこと:\n済んだこと:\n次にすること:\n"
            "分かったことには、数字、名前、日付を正確に書き、もとのページの番号を [1] のように付けてください。結果に書かれていないことは書かないでください。" + ("前の作業メモに書いたことも、まだ要るものは残してください。" if g["memo"] else ""))
-    b = dict(messages=past(g, msgs) + extra + [{"role": "user", "content": ask}], stream=True, return_progress=True, temperature=.3, top_p=.9, max_tokens=int(room(g, 2200, 1400, 800)), chat_template_kwargs=how(False))
+    b = dict(messages=past(g, msgs) + extra + [{"role": "user", "content": ask}], stream=True, return_progress=True, temperature=.3, top_p=.9, presence_penalty=0, max_tokens=int(room(g, 2200, 1400, 800)), chat_template_kwargs=how(False))
     if g["tools"]: b.update(tools=[tell(g, t) for t in g["tools"]], tool_choice="none")
     said = ""
     try:
@@ -1953,13 +1953,36 @@ def shown(g):
     g["nm"] += 1; k = f"memo{g['nm']}"
     return [{"role": "assistant", "content": "", "tool_calls": [{"id": k, "type": "function", "function": {"name": "work_memo", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": k, "content": recall(g)}]
 
+def echo(t):
+    """終わりの部分が同じ文のくり返しになっていたら、(1回ぶんまで残した長さ) を返す。短い言葉がまた出てくるだけなら何もしない"""
+    s = t[-5000:]; base = len(t) - len(s); hard = 3 if s.count("```") % 2 or t.count("```") % 2 else 1      # コードや表には、同じ行が続くこともある
+    for x, times in ((s, 4), (re.sub(r"\d", "0", s), 12)):      # 2つめは、番号だけが違う、同じ文のくり返し。数字の表は当てはめない
+        n = len(x)
+        for k in range(1, min(900, n // 3) + 1):
+            if x[-k:] != x[-2 * k:-k]: continue
+            if times == 12 and len(re.sub(r"[\W\d_]", "", x[-k:])) < 15: continue
+            r = 2
+            while (r + 1) * k <= n and x[-(r + 1) * k:-r * k] == x[-k:]: r += 1
+            if r >= times * hard and r * k >= (300 if times == 4 else 600) * hard * (1 if x[-k:].strip() else 6):
+                p = n - r * k
+                while p > 0 and x[p - 1] == x[p - 1 + k]: p -= 1      # くり返しの始まり
+                e = p + k; m = re.compile(r"[。！？!?\n]").search(x, max(0, e - 1), e + min(k, 200)); return base + (m.end() if m else e)      # 文の切れ目まで残す
+    return 0
+AGAIN = re.compile(r"回.{0,6}(くり返|繰り返|書いて|言って|並べて|出して)|(くり返|繰り返)し(て|書)|repeat", re.I)
+
 GOON = re.compile(r"^\s*(続けて|続き|つづ|go on|continue|keep going)", re.I)
 def stream(g, msgs, think, extra, choice):
     """1回ぶんの返事を受け取り、道具の呼び出しがあれば返す"""
-    par = dict(temperature=1.0, top_p=.95) if think else dict(temperature=.7, top_p=.8, presence_penalty=1.5)
-    if (want or {}).get("model") in Q4: par.update(min_p=.01, presence_penalty=1.5)      # 小さい圧縮のQwen4は、同じことをくり返しやすい
+    # presence_penalty は、直前の64トークンに出た言葉を避けさせる。くり返しは減るが、同じ用語を2度書けずに日本語が崩れるので、どのモデルでも使わない。くり返しは echo() で見つけて止める
+    m = (want or {}).get("model"); par = dict(temperature=1.0, top_p=.95) if think else dict(temperature=.7, top_p=.8)      # 作った人のすすめ
+    if m in Q4 or m == "q4x": par = dict(temperature=.7, top_p=.9) if think else dict(temperature=.6, top_p=.8)      # Qwen4は、温度が高いほど日本語にほかの言葉が混ざるという測定がある
+    if m in Q4: par.update(temperature=.6 if think else .5, min_p=.05)      # 圧縮の強いものは、めったに出ない言葉を拾わせない
     if g["code"]: par = dict(temperature=.6 if think else .3, top_p=.9)      # ソースを写すときに言葉を変えさせない
-    if "run_python" in g["tools"] and (g["runs"] or SUMMY.search(g["asked"][-1] if g["asked"] else "")): par.pop("presence_penalty", None); par["temperature"] = min(par["temperature"], .6)      # コードの中の言葉を、くり返しとして避けさせない
+    if "run_python" in g["tools"] and (g["runs"] or SUMMY.search(g["asked"][-1] if g["asked"] else "")): par["temperature"] = min(par["temperature"], .6)
+    par["presence_penalty"] = 0                       # 書かないと、Strataは1.5を使う
+    if g["stern"]:                                    # くり返しで止めたあとの書き直しだけ、長いくり返しを避けさせる
+        par.update(temperature=par["temperature"] + .15, presence_penalty=.3)
+        if not isinstance(llm, Strata): par.update(presence_penalty=0, dry_multiplier=.6, dry_base=1.75, dry_allowed_length=12, dry_penalty_last_n=1024)
     if g["tools"]: par.update(tools=[tell(g, t) for t in g["tools"]], tool_choice=choice, parallel_tool_calls=False)
     while True:
         b = dict(messages=past(g, msgs) + extra, stream=True, return_progress=True, timings_per_token=True, top_k=20, max_tokens=8192 if think else 4096 if "run_python" in g["tools"] else 3072,
@@ -1980,7 +2003,7 @@ def stream(g, msgs, think, extra, choice):
                 continue
             print("model", e.code, said[:300], flush=True)
             raise Shut("文章が長すぎます" if b"exceed" in said else f"モデルのエラー（{e.code}）")
-    calls, mind, said, tail = {}, "", "", ""
+    calls, mind, said, tail, seen_at = {}, "", "", "", 0; free = AGAIN.search(g["asked"][-1] if g["asked"] else "")
     with r:
         for line in lines(g, r):
             if not line.startswith(b"data: {"): continue
@@ -2007,6 +2030,14 @@ def stream(g, msgs, think, extra, choice):
                         g["first"] = g["first"] or time.time(); g["text"] += d["content"]; said += d["content"]
                     else: g["think"] += 1; mind += d["reasoning_content"]
                     cv.notify_all()
+                if len(said) + len(mind) - seen_at >= 60 and not free:
+                    seen_at = len(said) + len(mind); x = said if d.get("content") else mind; n = echo(x)
+                    if n:                             # 同じ文をくり返している。1回ぶんを残して止める
+                        g["loop"] = "text" if d.get("content") else "mind"; print("echo", g["loop"], len(x), n, flush=True)
+                        if g["loop"] == "text":
+                            with cv: g["text"] = g["text"][:len(g["text"]) - len(said) + n]; g["back"] = min(g["back"], len(g["text"])); g["ep"] += 1; cv.notify_all()
+                            said = said[:n]
+                        return [], "", said
     if not calls and ("<function=" in said or "<tool_call>" in said):      # 呼び出しが文章のまま出てきたら、こちらで読み取る
         calls, cut = spelled(said)
         if calls and calls[0]["function"]["name"] in (g["tools"] if choice != "none" else []):
@@ -2123,12 +2154,21 @@ def run(g, msgs, think, web, links, day, py, memo=""):
             squeeze(g, msgs, extra)
             if g["stop"]: return
             last = turn == ROUNDS or strike >= 2
-            if last:
+            if last and not g["end_"]:
+                g["end_"] = True
                 if count >= 6 and g["idle"] >= 3: digest(g, msgs, extra)
                 if g["stop"]: return
                 g["warn"].insert(0, f"道具を{turn}回使ったので、ここでいったん区切りました。「続けて」と送ると、作業メモから続けます" if strike < 2 else "同じことのくり返しになったので、道具を止めて、分かったことで答えました。「続けて」と送ると、別のやり方で続けます")
                 extra.append({"role": "user", "content": "（アプリからの知らせ）この返事で道具を使えるのは、ここまでです。いま分かっていることだけで、答えを文章で書いてください。まだ終わっていないことがあれば、何が残っているかを最後に短く書き、「続けて」と送れば続きができると伝えてください。"})
             calls, mind, said = stream(g, msgs, think, extra, "none" if last else "required" if (web or g["tried"]) and not g["hits"] and not g["runs"] and not goon else "auto")
+            loop = g.pop("loop", "")
+            if loop and g["stop"]: return
+            if loop == "mind" and think and turn < ROUNDS: think = False; continue      # 考えが堂々めぐりになったら、考えるのをやめて答えさせる
+            if loop:
+                if g["stern"] or last: note(g, "同じ文のくり返しになったので、そこで止めました。続くときは、新しい会話で聞いてみてください"); break
+                g["stern"] = True; extra += [{"role": "assistant", "content": said}, {"role": "user", "content": "（アプリからの知らせ）同じ文のくり返しになったので、途中で止めました。もう書いたことはくり返さずに、続きだけを書いてください。書くことが残っていなければ、短くしめくくってください。"}]
+                with cv: g["text"] += "\n\n"
+                continue
             if not calls and g.pop("leak", False) and not g["stop"]:      # 呼び出しだけで終わった。道具なしで、答えを書かせ直す
                 keep, g["tools"] = g["tools"], []; extra.append({"role": "user", "content": "道具はもう使えません。ここまでに分かったことだけで、答えを文章で書いてください。"})
                 stream(g, msgs, think, extra, "none")
@@ -2177,7 +2217,7 @@ def sync(b):
         with cv:
             if x["id"] in gens: continue              # 同じ番号の送り直しは二重に作らない
             gens[x["id"]] = dict(id=x["id"], text="", think=0, first=None, done=False, err="", cut=False, stop=False, go=False, tools=[], refs=[], src=[], since=0, read_=0, warn=[], read=set(), may=set(),
-                                 tried=0, hits=0, shut=False, why="", act="", list={}, code=False, memo="", mv=0, nm=0, idle=0, old=[], thin=set(), runs=[], pics=[], docs=[], parts=[], rv=0, ran=0, yes=None, never=False, dir="", asked=[], py="", t=time.time(), ctx=8192,
+                                 tried=0, hits=0, shut=False, why="", act="", list={}, code=False, end_=False, stern=False, back=1 << 30, ep=0, memo="", mv=0, nm=0, idle=0, old=[], thin=set(), runs=[], pics=[], docs=[], parts=[], rv=0, ran=0, yes=None, never=False, dir="", asked=[], py="", t=time.time(), ctx=8192,
                                  args=(x["messages"], bool(x.get("think")), bool(x.get("web")), x.get("links") or [], str(x.get("day") or ""), x.get("py") if x.get("py") in ("auto", "ask", "turbo") else "", str(x.get("memo") or "")))
             for k in [k for k, g in gens.items() if g["done"]][:max(0, len(gens) - 40)]: gens.pop(k)
             cv.notify_all()
@@ -2192,7 +2232,10 @@ def sync(b):
             if "early" in b and not frm and g["first"] and time.time() - g["first"] > b["early"]: return True
     with cv:
         while not news() and time.time() < end: cv.wait(.1)
-        out = {k: peek(gens[k], frm) if k in gens else {"gone": True} for k, frm in ids.items()}; size = 0
+        eps, out, size = b.get("eps") or {}, {}, 0
+        for k, frm in ids.items():
+            g = gens.get(k); old = g and eps.get(k, 0) != g["ep"]      # くり返しを消したので、電話の側も少し戻してもらう
+            out[k] = {**peek(g, min(frm, g["back"]) if old else frm), **({"start": min(frm, g["back"]), "ep": g["ep"]} if old else {})} if g else {"gone": True}
         for k, (n, had) in (b.get("box") or {}).items():          # 動かしたコードと画像は、変わったときだけ渡す
             g = gens.get(k)
             if not g or k not in out: continue
@@ -2448,7 +2491,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-31d',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-31e',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -2832,7 +2875,7 @@ async function pump(){                        // 書きかけの返事を、ま�
     if(rt.s!=='ready'){await sleep(250);continue}                    // 準備中は follow が見ている
     const L=G[0].L,fresh=G.filter(g=>g.body),first=G.some(g=>!g.from),hold=first&&!n?25:L===fake?4:pace(n?9:5),early=L===fake?2.5:soon();n++;
     for(const g of G)g.due=Date.now()+(L===fake?0:jam())+(g.from?hold*1000+600:3000);
-    try{const v=await L.op('sync',{new:fresh.map(g=>g.body),ids:Object.fromEntries(G.map(g=>[g.id,g.from])),box:Object.fromEntries(G.filter(g=>g.L===real).map(g=>[g.id,[g.rv||0,g.nopic?-1:g.m.pics?.length||0]])),docs:Object.fromEntries(G.filter(g=>g.L===real&&g.npart&&!g.nofile).map(g=>[g.id,g.parts?.length||0])),hold,early,memo:Object.fromEntries(G.filter(g=>g.L===real).map(g=>[g.id,g.mv||0])),...(tight()?{}:{acts:Object.fromEntries(G.map(g=>[g.id,g.act]))})});
+    try{const v=await L.op('sync',{new:fresh.map(g=>g.body),ids:Object.fromEntries(G.map(g=>[g.id,g.from])),box:Object.fromEntries(G.filter(g=>g.L===real).map(g=>[g.id,[g.rv||0,g.nopic?-1:g.m.pics?.length||0]])),docs:Object.fromEntries(G.filter(g=>g.L===real&&g.npart&&!g.nofile).map(g=>[g.id,g.parts?.length||0])),hold,early,eps:Object.fromEntries(G.map(g=>[g.id,g.ep||0])),memo:Object.fromEntries(G.filter(g=>g.L===real).map(g=>[g.id,g.mv||0])),...(tight()?{}:{acts:Object.fromEntries(G.map(g=>[g.id,g.act]))})});
       miss=0;fresh.forEach(g=>g.body=null);take(v,G)}
     catch(e){if(e.big)for(const g of G)if((g.npart||0)>(g.parts?.length||0)&&(g.bad2=(g.bad2||0)+1)>1)g.nofile=true;if(e.big)for(const g of G)if(g.npic>(g.m.pics?.length||0)&&(g.bad=(g.bad||0)+1)>1)g.nopic=true;          // 画像が大きくて届かないときは、画像をあきらめて文章を受け取る
       if(e.kind==='net'&&(e.away||++miss<=4)){await seen();if(!e.away){G.forEach(g=>g.wait='つなぎ直しています');await sleep(2000*miss)}continue}
@@ -2846,7 +2889,7 @@ function take(v,G){
   if(v.why&&v.spec===0&&rt.spec){S.spec={...S.spec,[shelfOf(rt.want||S)]:0};saveS();rt.spec=0;toast(v.why)}
   for(const g of G){const x=v.r?.[g.id];if(!x||g.stop||g.done)continue;
     if(x.gone){if(!g.body)end(g,'返事が途中で切れました');continue}
-    const m=g.m,L=g.L;g.all+=x.text||'';g.from=x.at||g.from;g.think=x.think||0;g.act=x.act||'';
+    const m=g.m,L=g.L;if(x.ep!=null){g.ep=x.ep;const t=[...g.all];if(x.start<t.length){g.all=t.slice(0,x.start).join('');g.shown=Math.min(g.shown,g.all.length);m.content=g.all.slice(0,g.shown);live1(g)}}g.all+=x.text||'';g.from=x.at||g.from;g.think=x.think||0;g.act=x.act||'';
     if(x.tps){m.tps=x.tps;m.n=x.n;if(L===fake)m.fake=true}
     if(x.runs){g.rv=x.rv;m.runs=x.runs.map((r,i)=>r.old&&m.runs?.[i]&&!m.runs[i].old&&m.runs[i].state===r.state?m.runs[i]:r);g.boxed=true}if(x.memo!=null){g.mv=x.mv;g.c.memo=x.memo.slice(0,9000);g.c.mat=Date.now();memoCard()}if(x.npic!=null)g.npic=x.npic;for(const u of x.pics||[]){const n=m.pics?.length||0;addPic(m,u);if((m.pics?.length||0)===n)g.nopic=true;g.boxed=true}
     if(x.npart!=null){g.npart=x.npart;g.docs=x.docs}if(x.parts)(g.parts||=[]).push(...x.parts);
