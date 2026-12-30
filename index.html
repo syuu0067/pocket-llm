@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-jbXj+I6kQRW784EQ7LwiJXj8ftJm6L45WgmtpB+0WMU='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-4sNM8f8EoIVycdB9sBU4UaxIs4x9m8FJP7zoyZVjqAw='; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; connect-src 'self' https://colaboratory.googleapis.com https://oauth2.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171614">
 <link rel="manifest" href="manifest.webmanifest">
@@ -42,11 +42,11 @@ header{display:flex;align-items:center;gap:4px;padding:calc(6px + env(safe-area-
 main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:16px max(16px,env(safe-area-inset-right,0px)) 20px max(16px,env(safe-area-inset-left,0px))}
 h1{font-size:26px;line-height:1.3;margin:8px 0 14px;font-weight:700;text-wrap:balance}
 .models{display:grid;gap:2px}
-.models label{display:grid;grid-template-columns:24px 1fr auto;gap:2px 12px;padding:13px 12px;border-radius:14px;align-items:center;cursor:pointer}
+.hd{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 12px;min-width:0}.models label{display:grid;grid-template-columns:24px 1fr;gap:2px 12px;padding:13px 12px;border-radius:14px;align-items:center;cursor:pointer}
 .models label:has(:checked){background:var(--soft)}
 .models input{appearance:none;width:22px;height:22px;border:2px solid var(--dim);border-radius:50%;margin:0;grid-row:span 2}
 .models input:checked{border:7px solid var(--red)}
-.models b{font-weight:600}.models em{font-style:normal;font-size:14px;color:var(--dim);grid-column:2/4}
+.models b{font-weight:600}.models em{font-style:normal;font-size:14px;color:var(--dim);grid-column:2}
 .models small{font-size:14px;font-variant-numeric:tabular-nums}
 .row{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:14px}
 .row>span{font-size:15px}
@@ -62,7 +62,7 @@ select,input[type=text],textarea.f{border:1px solid var(--line);background:var(-
 #boot li::before{content:"";width:12px;height:12px;border:2px solid currentColor;border-radius:50%;margin:auto}
 #boot li.now,#boot li.did{color:var(--ink)}#boot li.did::before{background:var(--ok);border-color:var(--ok)}#boot li.now::before{border-color:var(--red);animation:b 1.2s infinite}
 #boot small{font-size:14px;font-variant-numeric:tabular-nums;color:var(--dim)}
-.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;grid-column:2/4}
+.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;grid-column:2}
 .bar i{display:block;height:100%;background:var(--red);width:0;transition:width .6s linear}
 .try{display:grid;gap:8px}.try button{text-align:left;padding:14px 16px;border-radius:16px;background:var(--soft);min-height:52px}
 .m{margin:0 0 20px}
@@ -2378,8 +2378,8 @@ const MODELS=[
   {id:'q4',name:'Qwen4 35B-A3B',sub:'T4でも速い。はじめはこちら',gpus:['T4','L4']},
   {id:'q4free',name:'無検閲 Qwen4 35B-A3B',sub:'T4でも速い。断る反応を弱めた改造版',gpus:['T4','L4']},
   {id:'q4s',name:'Qwen4 35B-A3B（Strata）',sub:'別のエンジンで動かす。お試し',gpus:['T4','L4']},
-  {id:'fs',name:'Flash-Next',sub:'大きいモデル。準備は長め。お試し',gpus:['T4H']},
-  {id:'fsfree',name:'無検閲 Flash-Next',sub:'断る反応を弱めた改造版。お試し',gpus:['T4H']},
+  {id:'fs',name:'Flash-Next（Strata）',sub:'大きいモデル。準備は長め。お試し',gpus:['T4H']},
+  {id:'fsfree',name:'無検閲 Flash-Next（Strata）',sub:'断る反応を弱めた改造版。お試し',gpus:['T4H']},
   {id:'qwen',name:'Qwen3.8 27B',sub:'L4で動かすとき向け',gpus:['L4','T4']},
   {id:'free',name:'無検閲 Qwen3.8 27B',sub:'L4向け。断る反応を弱めた改造版',gpus:['L4','T4']},
   {id:'flash',name:'Flash-Next（A100）',sub:'84GB。大きいGPUで動かす。準備は長め',gpus:['A100','G4']},
@@ -2441,7 +2441,7 @@ async function openStore(){                 // 会話はこの端末の中だけ
 
 /* ---- うまくいかないときの記録。会話と鍵は入れない ---- */
 let diary=ls.get('diary')||[];
-const VER='2026-12-31b',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
+const VER='2026-12-31c',clean=t=>String(t||'').replace(/ya29\.[\w.-]+/g,'…').replace(/("?(?:token|access_token|url)"?\s*[:=]\s*"?)[^"\s,}]+/gi,'$1…').slice(0,700);
 const jot=(...a)=>{diary.push(new Date().toTimeString().slice(0,8)+' '+a.map(clean).join(' '));diary=diary.slice(-70);ls.set('diary',diary)};
 async function copylog(b){
   let more='';if(!rt.fake&&rt.name&&rt.step>0&&left()>0){b.textContent='集めています';try{const v=await real.op('log',{},'ctl');more='\n--- Colabの中\n'+clean(v.agent)+'\n---\n'+clean(v.llm)}catch(e){more='\n(Colabの中の記録は読めず: '+clean(e.message)+')'}}
@@ -3107,7 +3107,7 @@ $('switch').onclick=change;$('check').onclick=check;document.addEventListener('v
 
 /* ---- つなぐ ---- */
 MODELS.forEach(m=>{const l=el('label'),i=el('input');i.type='radio';i.name='model';i.value=m.id;i.id='m-'+m.id;
-  const nm=el('b','',m.name);nm.style.whiteSpace='nowrap';l.append(i,nm,el('small','',m.id==='custom'?'':gn(m.gpus[0])+'・'+GPUS[m.gpus[0]].t+'/時'),el('em','',m.sub));$('models').append(l);
+  const nm=el('b','',m.name);nm.style.whiteSpace='nowrap';const hd=el('span','hd');hd.append(nm);if(m.id!=='custom')hd.append(el('small','',gn(m.gpus[0])+'・'+GPUS[m.gpus[0]].t+'/時'));l.append(i,hd,el('em','',m.sub));$('models').append(l);
   i.onchange=()=>{S.model=m.id;saveS();paint()}});
 [['auto','おまかせ'],...Object.entries(GPUS).map(([k,v])=>[k,`${k}（${v.gb}GB）${v.t}ユニット/時`])].forEach(([v,t])=>{const o=el('option','',t);o.value=v;$('gpu').append(o);$('gpu2').append(o.cloneNode(true))});
 ['コードの例を見せて','今夜の献立を3つ考えて','東京の月ごとの平均気温を、だいたいの値でグラフにして'].forEach(t=>{const b=el('button','',t);b.onclick=()=>send(t);$('try').append(b)});
